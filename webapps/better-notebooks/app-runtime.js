@@ -3,12 +3,18 @@ import { hydrateRichMime, renderRichMime } from './mime-renderers.js';
 import { createNotebookState, recordHistory, resetHistory as resetNotebookHistory, restoreHistory } from './notebook-state.js';
 import { compareCells, loadDraft, removeDraft, saveDraft } from './recovery-drafts.js';
 import { pythonExport } from './modules/notebook-export.js';
-import { jupyterMessage as makeJupyterMessage, jupyterOutput as parseJupyterOutput } from './modules/kernel-protocol.js';
-import { captureScrollPositions as captureRenderScroll, restoreScrollPositions as restoreRenderScroll } from './modules/rendering.js';
+import { createKernelService } from './features/execution/kernel-service.js';
 import { datasetVariableName as datasetVariable, linkedDatasets as findLinkedDatasets } from './modules/dataset-integration.js';
 import { nativeDisplayMetadata, saveStatus } from './modules/dss-persistence.js';
 import { sectionModel } from './modules/markdown-sections.js';
 import { renderMarkdown } from './modules/markdown-renderer.js';
+import { cellsFromDocument, documentFromNotebook, sourceText } from './domain/notebook-document.js';
+import * as NotebookCommands from './domain/notebook-commands.js';
+import { createDssClient } from './adapters/dss-client.js';
+import { createJupyterClient } from './adapters/jupyter-client.js';
+import { createSaveCoordinator } from './adapters/save-coordinator.js';
+import { createCellView } from './features/cells/cell-view.js';
+import { validatedLineEdits, applyLineEdits, minimalReplacementEdit, sanitizeNotebookProposal } from './features/ai/proposals.js';
 
 const webappConfig = typeof dataiku !== 'undefined' && typeof dataiku.getWebAppConfig === 'function'
   ? dataiku.getWebAppConfig() : {};
@@ -24,7 +30,6 @@ let DATASETS = [
 ];
 const projectContext = { name: 'Current project', key: '', isDss: false, connections: [], sqlConnection: '', managedConnection: 'filesystem_managed' };
 const dss = { enabled: false, loading: false, workspaceLoaded: false, runtimes: [], activeRuntimeId: 'dss_builtin', kernel: null };
-let dssSaveTimer;
 let lastSuccessfulSaveAt = null;
 let saveFailure = null;
 let selectedDatasetName = '';
@@ -57,7 +62,6 @@ const pointerDrag = { active: false, candidate: null, preview: null, dropIndex: 
 const aiAssistant = { models: [], modelId: String(webappConfig.coding_llm_id || localStorage.getItem(storageKey('coding-llm-id')) || ''), available: false };
 const globalAssistant = { open: false, view: 'list', conversations: [], activeConversationId: '' };
 const cellsEl = document.querySelector('#cells');
-const template = document.querySelector('#cell-template');
 
 function loadGlobalAssistantConversations() {
   try {
@@ -88,7 +92,7 @@ function loadCells() {
   try { return JSON.parse(localStorage.getItem(storageKey('cells'))) || starterCells; }
   catch { return starterCells; }
 }
-function cloneCells(cells) { return cells.map(cell => ({ ...cell, id: crypto.randomUUID() })); }
+function cloneCells(cells) { return NotebookCommands.cloneCells(cells); }
 function loadNotebooks() {
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey('notebooks')));
@@ -168,225 +172,33 @@ function dssBackendBridge() {
   if (typeof getWebAppBackendUrl === 'function') return getWebAppBackendUrl;
   return null;
 }
-function dssBackendUrl(path) {
-  const bridge = dssBackendBridge();
-  if (!bridge) throw new Error('DSS webapp bridge is unavailable.');
-  return bridge(`/${String(path).replace(/^\/+/, '')}`);
-}
-function isDssWebappRuntime() { return Boolean(dssBackendBridge()); }
-async function dssRequest(path, options = {}) {
-  const response = await fetch(dssBackendUrl(path), {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options,
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error || `DSS request failed (${response.status})`);
-  return payload;
-}
-async function dssStreamRequest(path, body, onEvent) {
-  const response = await fetch(dssBackendUrl(path), {
-    method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' }, body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    const payload = await response.json().catch(() => ({}));
-    throw new Error(payload.error || `DSS request failed (${response.status})`);
-  }
-  if (!response.body) throw new Error('The browser does not support streamed LLM responses.');
-  const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
-  const consume = raw => {
-    const lines = raw.split('\n'); const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim() || 'message';
-    const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
-    if (data) onEvent(event, JSON.parse(data));
-  };
-  while (true) {
-    const { value, done } = await reader.read(); buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-    let boundary = buffer.indexOf('\n\n');
-    while (boundary >= 0) { consume(buffer.slice(0, boundary)); buffer = buffer.slice(boundary + 2); boundary = buffer.indexOf('\n\n'); }
-    if (done) break;
-  }
-  if (buffer.trim()) consume(buffer);
-}
-function xsrfToken() {
-  const match = document.cookie.match(/(?:^|; )_xsrf=([^;]+)/);
-  return match ? decodeURIComponent(match[1]) : '';
-}
-let jupyterXsrfBootstrap = null;
-async function ensureJupyterXsrfToken() {
-  const existing = xsrfToken();
-  if (existing) return existing;
-  // On a fresh DSS login, the Jupyter application's XSRF cookie is not always
-  // created until its landing page is visited. Do that in the background so a
-  // Better Notebooks user does not have to open a separate native notebook.
-  if (!jupyterXsrfBootstrap) {
-    jupyterXsrfBootstrap = fetch('/jupyter/tree', { credentials: 'same-origin', redirect: 'follow' })
-      .catch(error => console.warn('Could not initialize the DSS Jupyter session.', error))
-      .finally(() => { jupyterXsrfBootstrap = null; });
-  }
-  await jupyterXsrfBootstrap;
-  return xsrfToken();
-}
-async function jupyterRequest(path, options = {}) {
-  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
-  const method = String(options.method || 'GET').toUpperCase();
-  const token = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) ? await ensureJupyterXsrfToken() : xsrfToken();
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && !token) {
-    throw new Error('DSS is still initializing its Jupyter session. Please retry in a moment.');
-  }
-  if (token) headers['X-XSRFToken'] = token;
-  // DSS's embedded Jupyter server uses Tornado's check_xsrf_cookie. Some DSS
-  // versions accept the header, while others require the token as the literal
-  // `_xsrf` request argument (not inside the JSON payload).
-  const separator = path.includes('?') ? '&' : '?';
-  const xsrfArgument = token ? `${separator}_xsrf=${encodeURIComponent(token)}` : '';
-  const response = await fetch(`/jupyter/${path.replace(/^\//, '')}${xsrfArgument}`, { credentials: 'same-origin', headers, ...options });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.message || payload.reason || `Jupyter request failed (${response.status})`);
-  return payload;
-}
-function notebookKernelName(notebook) {
-  return dss.runtimes.find(runtime => runtime.id === notebook.runtimeId)?.kernelSpec?.name
-    || notebook.dssContent?.metadata?.kernelspec?.name || 'python3';
-}
+const dssClient = createDssClient(dssBackendBridge);
+function isDssWebappRuntime() { return dssClient.available(); }
+const dssRequest = (...args) => dssClient.request(...args);
+const dssStreamRequest = (...args) => dssClient.stream(...args);
+const jupyterClient = createJupyterClient({});
+const jupyterRequest = (...args) => jupyterClient.request(...args);
 function setKernelStatus(label, state = 'idle') {
   const pill = document.querySelector('#kernel-status');
   if (!pill) return;
   pill.textContent = `● ${label}`;
   pill.dataset.state = state;
 }
-function jupyterSocketUrl(kernelId, sessionId) {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/jupyter/api/kernels/${encodeURIComponent(kernelId)}/channels?session_id=${encodeURIComponent(sessionId)}`;
-}
-function finishJupyterExecution(kernel, messageId) {
-  const request = kernel.pending.get(messageId); if (!request) return;
-  clearTimeout(request.timeout); kernel.pending.delete(messageId); setKernelStatus('Connected', 'connected');
-  request.resolve({ outputs: request.outputs, executionCount: request.executionCount });
-}
-function handleJupyterMessage(event) {
-  let message;
-  try { message = JSON.parse(event.data); } catch { return; }
-  const kernel = dss.kernel;
-  if (!kernel) return;
-  const request = kernel.pending.get(message.parent_header?.msg_id);
-  if (!request) return;
-  if (request.kind === 'inspect') {
-    if (message.header?.msg_type === 'inspect_reply') {
-      clearTimeout(request.timeout); kernel.pending.delete(message.parent_header?.msg_id);
-      request.resolve(message.content?.found ? (message.content.data?.['text/plain'] || message.content.data?.['text/html'] || '') : '');
-    }
-    return;
-  }
-  if (request.kind === 'complete') {
-    if (message.header?.msg_type === 'complete_reply') {
-      clearTimeout(request.timeout); kernel.pending.delete(message.parent_header?.msg_id);
-      request.resolve({ matches: message.content?.matches || [], cursorStart: message.content?.cursor_start });
-    }
-    return;
-  }
-  const output = parseJupyterOutput(message);
-  if (output) { request.outputs.push(output); request.onOutput?.(request.outputs); }
-  if (message.header?.msg_type === 'execute_reply') {
-    request.executionCount = message.content?.execution_count;
-    // DSS/Jupyter normally follows with an IOPub idle message. Guard against
-    // proxies that omit it so a completed cell cannot remain "Running…".
-    setTimeout(() => finishJupyterExecution(kernel, message.parent_header?.msg_id), 500);
-  }
-  if (message.header?.msg_type === 'status' && message.content?.execution_state === 'idle') {
-    finishJupyterExecution(kernel, message.parent_header?.msg_id);
-  }
-}
-async function connectDssKernel(notebook) {
-  if (!projectContext.key) await loadProjectContext();
-  if (!projectContext.key) throw new Error('The current DSS project is not available. Refresh the webapp and try again.');
-  if (dss.kernel?.notebookId === notebook.id && dss.kernel.socket.readyState === WebSocket.OPEN) return dss.kernel;
-  if (dss.kernel?.socket) dss.kernel.socket.close();
-  await flushDssSave(notebook);
-  setKernelStatus('Starting…', 'starting');
-  const kernelName = notebookKernelName(notebook);
-  let session;
-  try {
-    session = await jupyterRequest('api/sessions', {
-      method: 'POST', body: JSON.stringify({
-        path: `${projectContext.key}/${notebook.name}.ipynb`, type: 'notebook', name: '',
-        kernel: { id: null, name: kernelName },
-      }),
+const kernelService = createKernelService({
+  dss, projectContext, loadProjectContext, flushDssSave, setKernelStatus, jupyterClient,
+  onInterrupted: () => {
+    state.cells.filter(cell => executionState(cell).status === 'running').forEach(cell => {
+      cell.running = false;
+      setExecution(cell, { status: 'interrupted', finishedAt: Date.now(), durationMs: Date.now() - (executionState(cell).startedAt || Date.now()) });
     });
-  } catch (error) {
-    throw new Error(`DSS could not start the \"${kernelName}\" kernel: ${error.message}`);
-  }
-  if (!session.kernel?.id) throw new Error('DSS started a session without a kernel.');
-  const sessionId = crypto.randomUUID();
-  const socket = new WebSocket(jupyterSocketUrl(session.kernel.id, sessionId));
-  const kernel = { notebookId: notebook.id, sessionId, dssSessionId: session.id, kernelId: session.kernel.id, socket, pending: new Map() };
-  dss.kernel = kernel;
-  await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Timed out while connecting to the DSS kernel.')), 20000);
-    socket.addEventListener('open', () => { clearTimeout(timeout); resolve(); }, { once: true });
-    socket.addEventListener('error', () => { clearTimeout(timeout); reject(new Error('Could not connect to the DSS kernel WebSocket.')); }, { once: true });
-  });
-  socket.addEventListener('message', handleJupyterMessage);
-  socket.addEventListener('close', () => { if (dss.kernel === kernel) { dss.kernel = null; setKernelStatus('Disconnected', 'error'); } });
-  await configureKernelDisplay(notebook, kernel);
-  setKernelStatus('Connected', 'connected');
-  return kernel;
-}
-async function configureKernelDisplay(notebook, kernel) {
-  if (kernel.displayConfigured) return;
-  kernel.displayConfigured = true;
-  try {
-    await executeInDssKernel(notebook, "try:\n    from IPython import get_ipython\n    get_ipython().run_line_magic('matplotlib', 'inline')\nexcept Exception:\n    pass", null, { silent: true, timeout: 8000 });
-  } catch (error) {
-    // The standard MIME renderer still supports Plotly, Vega, and images when
-    // Matplotlib is unavailable in the selected code environment.
-    console.warn('Could not configure Matplotlib inline output.', error);
-  }
-}
-async function executeInDssKernel(notebook, source, onOutput, options = {}) {
-  const kernel = await connectDssKernel(notebook);
-  const message = makeJupyterMessage('execute_request', {
-    code: source, silent: Boolean(options.silent), store_history: !options.silent, user_expressions: {}, allow_stdin: false, stop_on_error: true,
-  }, kernel.sessionId);
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      kernel.pending.delete(message.header.msg_id);
-      reject(new Error(`Cell execution timed out after ${(options.timeout || 90000) / 1000} seconds.`));
-    }, options.timeout || 90000);
-    kernel.pending.set(message.header.msg_id, { outputs: [], executionCount: null, resolve, reject, timeout, onOutput });
-    setKernelStatus('Running…', 'busy');
-    kernel.socket.send(JSON.stringify({ ...message, channel: 'shell' }));
-  });
-}
-async function inspectInDssKernel(notebook, code, cursorPos) {
-  // Keep hover passive: only inspect an already-running notebook kernel.
-  const kernel = dss.kernel;
-  if (!kernel || kernel.notebookId !== notebook.id || kernel.socket.readyState !== WebSocket.OPEN) return '';
-  const message = makeJupyterMessage('inspect_request', { code, cursor_pos: cursorPos, detail_level: 0 }, kernel.sessionId);
-  return new Promise(resolve => {
-    const timeout = setTimeout(() => { kernel.pending.delete(message.header.msg_id); resolve(''); }, 2500);
-    kernel.pending.set(message.header.msg_id, { kind: 'inspect', resolve, timeout });
-    kernel.socket.send(JSON.stringify({ ...message, channel: 'shell' }));
-  });
-}
-async function completeInDssKernel(notebook, code, cursorPos) {
-  const kernel = dss.kernel;
-  if (!kernel || kernel.notebookId !== notebook.id || kernel.socket.readyState !== WebSocket.OPEN) return { matches: [] };
-  const message = makeJupyterMessage('complete_request', { code, cursor_pos: cursorPos }, kernel.sessionId);
-  return new Promise(resolve => {
-    const timeout = setTimeout(() => { kernel.pending.delete(message.header.msg_id); resolve({ matches: [] }); }, 1400);
-    kernel.pending.set(message.header.msg_id, { kind: 'complete', resolve, timeout });
-    kernel.socket.send(JSON.stringify({ ...message, channel: 'shell' }));
-  });
-}
-async function interruptDssExecution() {
-  if (!dss.kernel?.kernelId) return;
-  setKernelStatus('Interrupting…', 'busy');
-  await jupyterRequest(`api/kernels/${encodeURIComponent(dss.kernel.kernelId)}/interrupt`, { method: 'POST', body: '{}' });
-  state.cells.filter(cell => executionState(cell).status === 'running').forEach(cell => {
-    cell.running = false;
-    setExecution(cell, { status: 'interrupted', finishedAt: Date.now(), durationMs: Date.now() - (executionState(cell).startedAt || Date.now()) });
-  });
-  save(); renderCells();
-}
+    save(); renderCells();
+  },
+});
+const connectDssKernel = (...args) => kernelService.connect(...args);
+const executeInDssKernel = (...args) => kernelService.execute(...args);
+const inspectInDssKernel = (...args) => kernelService.inspect(...args);
+const completeInDssKernel = (...args) => kernelService.complete(...args);
+const interruptDssExecution = (...args) => kernelService.interrupt(...args);
 function setSavedState(message, isError = false) {
   const status = document.querySelector('#saved-state');
   status.textContent = message;
@@ -397,13 +209,9 @@ function markSaveSuccessful(message = 'Saved to DSS') {
   lastSuccessfulSaveAt = Date.now(); saveFailure = null;
   setSavedState(saveStatus(message, lastSuccessfulSaveAt));
 }
-function sourceText(source) { return Array.isArray(source) ? source.join('') : String(source || ''); }
 function outputText(value) {
-  // Jupyter tracebacks can retain ANSI terminal colour sequences. They are not
-  // useful in a browser output block and make long tracebacks unreadable.
   return sourceText(value).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 }
-function sourceLines(source) { return source ? source.match(/[^\n]*\n|[^\n]+/g) || [] : []; }
 function executionState(cell) {
   const existing = cell.execution || {};
   if (existing.status) return existing;
@@ -443,43 +251,21 @@ function nextExecutionOrder() {
   return state.nextExecutionOrder++;
 }
 function dssDocumentFor(notebook) {
-  const document = structuredClone(notebook.dssContent || { nbformat: 4, nbformat_minor: 5, metadata: {} });
-  document.metadata = document.metadata || {};
-  const runtime = dss.runtimes.find(item => item.id === notebook.runtimeId);
-  if (runtime?.kernelSpec) document.metadata.kernelspec = runtime.kernelSpec;
-  document.cells = notebook.cells.map(cell => {
-    const metadata = { ...(cell.dssCell?.metadata || {}) };
-    metadata.betterNotebooks = { ...(metadata.betterNotebooks || {}), execution: executionState(cell) };
-    if (cell.type === 'sql') metadata.betterNotebooks = { ...(metadata.betterNotebooks || {}), cellType: 'sql' };
-    else if (metadata.betterNotebooks?.cellType === 'sql') delete metadata.betterNotebooks.cellType;
-    if (cell.type === 'markdown') metadata.betterNotebooks = { ...(metadata.betterNotebooks || {}), collapsed: Boolean(cell.collapsed) };
-    return {
-      ...(cell.dssCell || {}), metadata, cell_type: cell.type === 'markdown' ? 'markdown' : 'code',
-      source: sourceLines(cell.source), execution_count: cell.dssCell?.execution_count ?? null,
-      outputs: cell.dssCell?.outputs || [],
-    };
-  });
-  return document;
+  return documentFromNotebook(notebook, dss.runtimes.find(item => item.id === notebook.runtimeId));
 }
-async function saveDssNotebook(notebook) {
-  const payload = await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`, {
-    method: 'PUT', body: JSON.stringify({ notebook: dssDocumentFor(notebook) }),
-  });
-  notebook.dssContent = payload.notebook;
-  clearDraft(notebook);
-}
-function queueDssSave(notebook) {
-  clearTimeout(dssSaveTimer); setSavedState('Saving to DSS…');
-  dssSaveTimer = setTimeout(async () => {
-    try { await saveDssNotebook(notebook); markSaveSuccessful(); }
-    catch (error) { saveFailure = error; setSavedState(`Save failed — retry`, true); console.warn(error); }
-  }, 650);
-}
-async function flushDssSave(notebook) {
-  clearTimeout(dssSaveTimer);
-  setSavedState('Saving to DSS…');
-  await saveDssNotebook(notebook); markSaveSuccessful();
-}
+const saveCoordinator = createSaveCoordinator({
+  write: async notebook => {
+    const payload = await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`, {
+      method: 'PUT', body: JSON.stringify({ notebook: dssDocumentFor(notebook) }),
+    });
+    notebook.dssContent = payload.notebook;
+  },
+  onSaved: notebook => { clearDraft(notebook); markSaveSuccessful(); },
+  onError: (_notebook, error) => { saveFailure = error; setSavedState('Save failed — retry', true); console.warn(error); },
+});
+function queueDssSave(notebook) { setSavedState('Saving to DSS…'); saveCoordinator.changed(notebook); }
+async function flushDssSave(notebook) { setSavedState('Saving to DSS…'); await saveCoordinator.flush(notebook); }
+async function saveDssNotebook(notebook) { setSavedState('Saving to DSS…'); await saveCoordinator.saveNow(notebook); }
 function queuePythonCheck(cell) {
   if (!dss.enabled || cell.type !== 'python') return;
   clearTimeout(diagnosticsTimers.get(cell.id));
@@ -491,18 +277,7 @@ function queuePythonCheck(cell) {
     BetterNotebookEditor.setDiagnostic(cell.id, [...(cell.diagnostic ? [cell.diagnostic] : []), ...staticDiagnostics(cell.id)]);
   }, 500));
 }
-function cellsFromDss(raw) {
-  return (raw.cells || []).map(cell => ({
-    id: crypto.randomUUID(),
-    type: cell.cell_type === 'markdown' ? 'markdown' : cell.metadata?.betterNotebooks?.cellType === 'sql' ? 'sql' : 'python',
-    source: sourceText(cell.source),
-    meta: cell.execution_count ? `Previously run · #${cell.execution_count}` : '',
-    output: cell.outputs?.length ? { outputs: cell.outputs } : '',
-    execution: cell.metadata?.betterNotebooks?.execution || (cell.execution_count ? { status: cell.outputs?.some(output => output.output_type === 'error') ? 'failed' : 'succeeded', order: cell.execution_count, startedAt: null, finishedAt: null, durationMs: null } : { status: 'never', order: null, startedAt: null, finishedAt: null, durationMs: null }),
-    collapsed: Boolean(cell.metadata?.betterNotebooks?.collapsed),
-    dssCell: cell,
-  }));
-}
+function cellsFromDss(raw) { return cellsFromDocument(raw); }
 function runtimeIdFor(kernelSpec) {
   const name = kernelSpec?.name || '';
   const discovered = dss.runtimes.find(runtime => runtime.kernelSpec?.name === name);
@@ -889,78 +664,6 @@ function notebookAssistantSnapshot() {
     cells: state.cells.map(cell => ({ id: cell.id, type: cell.type, source: cell.source })),
   };
 }
-function validatedLineEdits(source, edits) {
-  if (!Array.isArray(edits) || !edits.length) return [];
-  const lines = String(source || '').split('\n'); const accepted = [];
-  for (const edit of edits) {
-    const startLine = Number(edit?.startLine); const endLine = Number(edit?.endLine);
-    if (!Number.isInteger(startLine) || !Number.isInteger(endLine) || startLine < 1 || endLine < startLine || endLine > lines.length || typeof edit.expected !== 'string' || typeof edit.replacement !== 'string') continue;
-    const expected = lines.slice(startLine - 1, endLine).join('\n');
-    if (expected !== edit.expected || expected === edit.replacement || accepted.some(previous => startLine <= previous.endLine && endLine >= previous.startLine)) continue;
-    accepted.push({ startLine, endLine, expected, replacement: edit.replacement });
-  }
-  return accepted.sort((left, right) => left.startLine - right.startLine);
-}
-function applyLineEdits(source, edits) {
-  const lines = String(source || '').split('\n');
-  [...edits].sort((left, right) => right.startLine - left.startLine).forEach(edit => lines.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1, ...edit.replacement.split('\n')));
-  return lines.join('\n');
-}
-function minimalReplacementEdit(beforeSource, afterSource) {
-  if (beforeSource === afterSource || !String(beforeSource || '').length) return [];
-  const before = String(beforeSource).split('\n'); const after = String(afterSource || '').split('\n');
-  let prefix = 0;
-  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix += 1;
-  let suffix = 0;
-  while (suffix < before.length - prefix && suffix < after.length - prefix && before[before.length - 1 - suffix] === after[after.length - 1 - suffix]) suffix += 1;
-  // A pure append has no existing line range. Attach it to the preceding line
-  // so it remains a valid, reviewable edit rather than falling back to a full
-  // cell rewrite.
-  if (prefix === before.length) {
-    const last = before.length - 1;
-    return [{ startLine: last + 1, endLine: last + 1, expected: before[last], replacement: `${before[last]}\n${after.slice(prefix).join('\n')}` }];
-  }
-  const startLine = prefix + 1; const endLine = before.length - suffix;
-  if (endLine < startLine) {
-    const inserted = after.slice(prefix, after.length - suffix).join('\n');
-    // The protocol uses a non-empty line range. Anchor a middle insertion to
-    // its neighboring source line, retaining that line in the replacement.
-    if (prefix > 0) {
-      const anchor = before[prefix - 1];
-      return validatedLineEdits(beforeSource, [{ startLine: prefix, endLine: prefix, expected: anchor, replacement: `${anchor}\n${inserted}` }]);
-    }
-    const anchor = before[0];
-    return validatedLineEdits(beforeSource, [{ startLine: 1, endLine: 1, expected: anchor, replacement: `${inserted}\n${anchor}` }]);
-  }
-  const expected = before.slice(prefix, before.length - suffix).join('\n');
-  const replacement = after.slice(prefix, after.length - suffix).join('\n');
-  return validatedLineEdits(beforeSource, [{ startLine, endLine, expected, replacement }]);
-}
-function sanitizeNotebookProposal(value) {
-  if (!value || typeof value !== 'object' || !Array.isArray(value.changes)) throw new Error('The assistant did not return a notebook change set.');
-  const validTypes = new Set(['python', 'sql', 'markdown']); const ids = new Set(state.cells.map(cell => cell.id));
-  const changes = value.changes.map(change => {
-    if (!change || typeof change !== 'object') return null;
-    if (change.op === 'edit_cell' && ids.has(change.cellId)) {
-      const cell = getCell(change.cellId); const edits = validatedLineEdits(cell?.source, change.edits);
-      return edits.length ? { id: crypto.randomUUID(), op: change.op, cellId: change.cellId, type: cell.type, edits } : null;
-    }
-    if (change.op === 'replace_cell' && ids.has(change.cellId) && validTypes.has(change.type || getCell(change.cellId)?.type) && typeof change.source === 'string') {
-      const cell = getCell(change.cellId); const beforeSource = cell?.source || '';
-      if (change.source === beforeSource) return null;
-      const edits = minimalReplacementEdit(beforeSource, change.source);
-      // Normalize model fallbacks into an in-editor patch. Even a broad edit
-      // stays in the cell, rather than reverting to the old under-cell card.
-      if (edits.length) return { id: crypto.randomUUID(), op: 'edit_cell', cellId: change.cellId, type: cell.type, edits };
-      return { id: crypto.randomUUID(), op: change.op, cellId: change.cellId, type: change.type || cell.type, source: change.source, beforeSource };
-    }
-    if (change.op === 'insert_after' && ids.has(change.cellId) && validTypes.has(change.cell?.type) && typeof change.cell?.source === 'string') return { id: crypto.randomUUID(), op: change.op, cellId: change.cellId, cell: { type: change.cell.type, source: change.cell.source } };
-    if (change.op === 'delete_cell' && ids.has(change.cellId)) return { id: crypto.randomUUID(), op: change.op, cellId: change.cellId, beforeSource: getCell(change.cellId)?.source || '' };
-    if (change.op === 'create_notebook' && typeof change.name === 'string' && change.name.trim() && Array.isArray(change.cells) && change.cells.every(cell => validTypes.has(cell?.type) && typeof cell.source === 'string')) return { id: crypto.randomUUID(), op: change.op, name: change.name.trim().slice(0, 100), cells: change.cells.map(cell => ({ type: cell.type, source: cell.source })) };
-    return null;
-  }).filter(Boolean);
-  return { id: crypto.randomUUID(), notebookId: activeNotebook()?.id || '', message: String(value.message || 'Notebook change proposal ready.'), changes };
-}
 function stagedProposal() {
   const proposal = activeGlobalConversation()?.proposal;
   return proposal?.notebookId === activeNotebook()?.id ? proposal : null;
@@ -1028,7 +731,8 @@ function renderGlobalAssistant() {
   messages.innerHTML = conversation.messages.map(message => `<article class="global-ai-message ${message.role}"><strong>${message.role === 'user' ? 'You' : 'Notebook AI'}</strong><div>${message.role === 'assistant' ? markdownMarkup(message.content || 'Preparing proposal…') : escapeHTML(message.content)}</div></article>`).join('') || '<p class="global-ai-empty">Ask for an explanation, a notebook-wide refactor, or a new notebook.</p>';
   messages.scrollTop = messages.scrollHeight;
   const proposal = document.querySelector('#global-ai-proposal');
-  proposal.classList.toggle('hidden', isList || !conversation.proposal); proposal.innerHTML = conversation.proposal ? proposalDiffMarkup(conversation.proposal) : '';
+  const currentProposal = stagedProposal();
+  proposal.classList.toggle('hidden', isList || !currentProposal); proposal.innerHTML = currentProposal ? proposalDiffMarkup(currentProposal) : '';
   document.querySelector('#global-ai-form').classList.toggle('hidden', isList);
   document.querySelector('.global-ai-note').classList.toggle('hidden', isList);
 }
@@ -1052,7 +756,7 @@ async function sendGlobalAssistantQuestion(question) {
     });
     if (streamError) throw new Error(streamError);
     if (!rawProposal) throw new Error('Notebook AI did not return a change proposal.');
-    conversation.proposal = sanitizeNotebookProposal(rawProposal);
+    conversation.proposal = sanitizeNotebookProposal(rawProposal, state.cells, activeNotebook()?.id);
     renderCells();
   } catch (error) {
     assistantMessage.content = `Unable to prepare a proposal: ${error.message}`;
@@ -1061,11 +765,11 @@ async function sendGlobalAssistantQuestion(question) {
   }
 }
 async function applyGlobalAssistantProposal() {
-  const conversation = activeGlobalConversation(); const proposal = conversation.proposal; if (!proposal?.changes?.length) return;
+  const conversation = activeGlobalConversation(); const proposal = stagedProposal(); if (!proposal?.changes?.length) return;
   for (const change of [...proposal.changes]) await applyGlobalAssistantProposalChange(change.id);
 }
 async function applyGlobalAssistantProposalChange(changeId) {
-  const conversation = activeGlobalConversation(); const proposal = conversation.proposal;
+  const conversation = activeGlobalConversation(); const proposal = stagedProposal();
   const change = proposal?.changes?.find(item => item.id === changeId); if (!change) return;
   if (change.op === 'edit_cell') {
     const cell = getCell(change.cellId);
@@ -1092,7 +796,7 @@ async function applyGlobalAssistantProposalChange(changeId) {
   persistGlobalAssistantConversations(); renderWorkspace(); renderGlobalAssistant();
 }
 function rejectGlobalAssistantProposalChange(changeId) {
-  const conversation = activeGlobalConversation(); const proposal = conversation.proposal; if (!proposal) return;
+  const conversation = activeGlobalConversation(); const proposal = stagedProposal(); if (!proposal) return;
   proposal.changes = proposal.changes.filter(item => item.id !== changeId);
   if (!proposal.changes.length) conversation.proposal = null;
   persistGlobalAssistantConversations(); renderCells(); renderGlobalAssistant();
@@ -1187,90 +891,13 @@ function dataframeMarkup(html, cellId = '') {
 }
 function markdownMarkup(source) { return renderMarkdown(source); }
 function autoHeight(textarea) { textarea.style.height = 'auto'; textarea.style.height = `${Math.max(60, textarea.scrollHeight)}px`; }
-function renderCells() {
-  const scrollPositions = captureRenderScroll(cellsEl);
-  const editorApi = BetterNotebookEditor;
-  editorApi.destroyAll();
-  cellsEl.innerHTML = '';
-  const markdownSections = sectionModel(state.cells);
-  const proposal = stagedProposal();
-  state.cells.forEach((data, index) => {
-    const section = markdownSections.sections.get(data.id);
-    const node = template.content.firstElementChild.cloneNode(true);
-    node.dataset.id = data.id; node.dataset.type = data.type; node.draggable = false;
-    if (data.type === 'markdown' && !data.markdownEditing) node.classList.add('markdown-display');
-    if (data.type === 'markdown' && data.markdownEditing) node.classList.add('markdown-editing');
-    node.querySelector('.drag-handle').draggable = false;
-    if (state.selected.has(data.id)) node.classList.add('selected');
-    if (state.activeCellId === data.id) node.classList.add('active');
-    const executionDetail = executionState(data);
-    if (executionDetail.status === 'running') node.classList.add('running');
-    node.dataset.executionStatus = executionDetail.status;
-    if (markdownSections.hidden.has(data.id)) node.classList.add('section-hidden');
-    if (section?.collapsedCount && !data.markdownEditing) {
-      const collapseButton = node.querySelector('.section-collapse');
-      collapseButton.classList.remove('hidden');
-      collapseButton.dataset.toggleSection = data.id;
-      collapseButton.textContent = data.collapsed ? '›' : '⌄';
-      collapseButton.title = `${data.collapsed ? 'Expand' : 'Collapse'} ${section.title} section`;
-      collapseButton.setAttribute('aria-label', collapseButton.title);
-    }
-    const language = node.querySelector('.cell-language'); language.classList.add(data.type);
-    const editorHost = node.querySelector('.code-editor');
-    if (data.type === 'markdown' && data.markdownEditing) editorHost.classList.add('editing');
-    node.querySelector('.cell-check').checked = state.selected.has(data.id);
-    node.querySelector('.cell-ai-container').innerHTML = aiHelpMarkup(data);
-    node.querySelector('.cell-output').innerHTML = data.type === 'markdown' && !data.markdownEditing
-      ? `<div class="markdown-render" tabindex="0">${markdownMarkup(data.source)}${data.collapsed && section?.collapsedCount ? `<button class="collapsed-section-summary" type="button" data-toggle-section="${escapeHTML(data.id)}">${section.collapsedCount} cell${section.collapsedCount === 1 ? '' : 's'} collapsed</button>` : ''}</div>`
-      : outputMarkup(data.output, data.id);
-    const meta = node.querySelector('.execution-meta-top');
-    const label = executionLabel(data); const icon = executionIcon(executionDetail.status);
-    meta.textContent = label ? `${icon ? `${icon} ` : ''}${label}` : '';
-    meta.dataset.executionStatus = executionDetail.status;
-    meta.classList.toggle('success', executionDetail.status === 'succeeded');
-    meta.classList.toggle('error', executionDetail.status === 'failed');
-    meta.classList.toggle('neutral', ['queued', 'running', 'interrupted'].includes(executionDetail.status));
-    node.querySelector('.cell-footer').hidden = true;
-    node.querySelector('.more-cell').setAttribute('aria-label', `More actions for cell ${index + 1}`);
-    if (executionDetail.status === 'running') { const run = node.querySelector('.run-cell'); run.classList.add('is-running'); run.title = 'Interrupt execution'; run.setAttribute('aria-label', 'Interrupt execution'); }
-    const cellChanges = (proposal?.changes || []).filter(change => ['edit_cell', 'replace_cell', 'delete_cell'].includes(change.op) && change.cellId === data.id);
-    const inCellReviewEdits = data.ai?.proposedSource && data.ai.baseSource === data.source
-      ? minimalReplacementEdit(data.source, data.ai.proposedSource) : [];
-    if (cellChanges.length) {
-      node.classList.add('has-staged-ai-change');
-      const lineEdits = cellChanges.filter(change => change.op === 'edit_cell');
-      if (lineEdits.length) node.querySelector('.cell-actions').insertAdjacentHTML('afterbegin', lineEdits.map(stagedEditControlsMarkup).join(''));
-      node.querySelector('.cell-footer').insertAdjacentHTML('beforebegin', cellChanges.map(inlineProposalMarkup).join(''));
-    }
-    if (inCellReviewEdits.length) node.classList.add('has-staged-ai-change');
-    cellsEl.appendChild(node);
-    const insertedChanges = (proposal?.changes || []).filter(change => change.op === 'insert_after' && change.cellId === data.id);
-    insertedChanges.forEach(change => {
-      const review = document.createElement('div'); review.className = 'inline-ai-insert-row'; review.innerHTML = inlineProposalMarkup(change); cellsEl.appendChild(review);
-    });
-    if (!markdownSections.hidden.has(data.id)) {
-      editorApi.mount({
-        id: data.id, parent: editorHost, source: data.source, type: data.type, datasets: DATASETS, symbols: () => symbolsBefore(data.id), connections: projectContext.connections,
-        onChange: source => updateCell(data.id, { source }), onRun: () => runCell(data.id), onRunAndAdvance: () => runAndAdvance(data.id), onInspect: ({ code, pos }) => inspectInDssKernel(activeNotebook(), code, pos), onComplete: ({ code, pos }) => completeInDssKernel(activeNotebook(), code, pos),
-      });
-      editorApi.setReviewEdits(data.id, [...cellChanges.filter(change => change.op === 'edit_cell').flatMap(change => change.edits), ...inCellReviewEdits]);
-      editorApi.setDiagnostic(data.id, [...(data.diagnostic ? [data.diagnostic] : []), ...staticDiagnostics(data.id)]);
-    }
-    const gap = document.createElement('div'); gap.className = 'cell-insert-gap'; gap.dataset.dropIndex = String(index + 1); gap.innerHTML = `<div class="insert-menu"><button data-insert-after="${data.id}" data-insert-type="python">+&nbsp; Code Cell</button><button data-insert-after="${data.id}" data-insert-type="markdown">+&nbsp; Markdown Cell</button></div>`; cellsEl.appendChild(gap);
-  });
-  renderToolbar(); renderOutline(); renderCellMinimap();
-  hydrateRichMime(cellsEl).catch(error => console.warn('Could not hydrate rich outputs.', error));
-  // Removing a focused CodeMirror node can cause the browser to compensate
-  // after one or more layout frames. This is most visible when the final cell
-  // changes height because there is no content below it. Reapply the captured
-  // viewport after those deferred layouts without calling scrollIntoView.
-  requestAnimationFrame(() => {
-    restoreRenderScroll(scrollPositions);
-    requestAnimationFrame(() => restoreRenderScroll(scrollPositions));
-    window.setTimeout(() => restoreRenderScroll(scrollPositions), 50);
-    window.setTimeout(() => restoreRenderScroll(scrollPositions), 180);
-  });
-}
+const cellView = createCellView({
+  state, getActiveNotebook: activeNotebook, getDatasets: () => DATASETS, getConnections: () => projectContext.connections, getProposal: stagedProposal,
+  executionState, executionLabel, executionIcon, aiHelpMarkup, markdownMarkup, outputMarkup, escapeHTML,
+  minimalReplacementEdit, stagedEditControlsMarkup, inlineProposalMarkup, symbolsBefore, updateCell, runCell,
+  runAndAdvance, inspectInDssKernel, completeInDssKernel, staticDiagnostics, renderToolbar, renderOutline, renderCellMinimap,
+});
+const renderCells = () => cellView.render();
 function renderToolbar() {
   const toolbar = document.querySelector('#batch-toolbar'); const count = state.selected.size;
   toolbar.classList.toggle('hidden', count === 0); document.querySelector('#selection-count').textContent = `${count} cell${count === 1 ? '' : 's'} selected`;
@@ -1372,7 +999,7 @@ async function deleteActiveNotebook() {
     if (!next) { setSavedState('Create another notebook before deleting the last open notebook'); return; }
     if (!window.confirm(`Permanently delete native DSS notebook “${notebook.name}”? This also stops active sessions.`)) return;
     try {
-      clearTimeout(dssSaveTimer);
+      await saveCoordinator.remove(notebook);
       setSavedState('Deleting from DSS…');
       await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`, { method: 'DELETE' });
       state.notebooks.notebooks = state.notebooks.notebooks.filter(item => item.id !== notebook.id);
@@ -1383,8 +1010,8 @@ async function deleteActiveNotebook() {
   if (!window.confirm(`Delete “${notebook.name}” from this prototype workspace?`)) return; state.notebooks.notebooks = state.notebooks.notebooks.filter(item => item.id !== notebook.id); if (!state.notebooks.notebooks.length) return; const next = state.notebooks.notebooks[0]; state.activeNotebookId = next.id; state.cells = next.cells; state.selected.clear(); state.activeCellId = null; resetHistory(); persistNotebooks(); renderWorkspace();
 }
 function addFolder() { const modal = document.querySelector('#folder-modal'); modal.classList.remove('hidden'); requestAnimationFrame(() => document.querySelector('#folder-name-input').focus()); }
-function updateCell(id, patch) { const cell = getCell(id); Object.assign(cell, patch); save(); queuePythonCheck(cell); renderOutline(); renderLinkedDatasets(); }
-function insertAfter(id, cell = newCell()) { state.cells.splice(cellIndex(id) + 1, 0, cell); save(); renderCells(); focusCell(cell.id); }
+function updateCell(id, patch) { state.cells = NotebookCommands.updateCell(state.cells, id, patch); const cell = getCell(id); if (!cell) return; save(); queuePythonCheck(cell); renderOutline(); renderLinkedDatasets(); }
+function insertAfter(id, cell = newCell()) { state.cells = NotebookCommands.insertCells(state.cells, cellIndex(id) + 1, [cell]); save(); renderCells(); focusCell(cell.id); }
 function focusCell(id, preventScroll = false) {
   requestAnimationFrame(() => {
     BetterNotebookEditor.focus(id, preventScroll);
@@ -1429,24 +1056,18 @@ async function runAndAdvance(id) {
   const newCodeCell = newCell('python'); newCodeCell.source = ''; state.cells.push(newCodeCell); state.activeCellId = newCodeCell.id; save(); renderCells(); focusCell(newCodeCell.id, true);
 }
 function selectCell(id, selected) { selected ? state.selected.add(id) : state.selected.delete(id); renderCells(); }
-function duplicateSelected() { const selection = state.cells.filter(cell => state.selected.has(cell.id)); if (!selection.length) return; const last = Math.max(...selection.map(cell => cellIndex(cell.id))); const copies = selection.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); state.cells.splice(last + 1, 0, ...copies); state.selected = new Set(copies.map(cell => cell.id)); save(); renderCells(); }
-function copySelected(remove = false) { const selected = state.cells.filter(cell => state.selected.has(cell.id)); if (!selected.length) return; state.clipboard = selected.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); if (remove) { state.cells = state.cells.filter(cell => !state.selected.has(cell.id)); state.selected.clear(); } save(); renderCells(); }
-function pasteCells(afterId) { if (!state.clipboard.length) return; const cells = state.clipboard.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); const index = afterId ? cellIndex(afterId) + 1 : state.cells.length; state.cells.splice(index, 0, ...cells); state.selected = new Set(cells.map(cell => cell.id)); save(); renderCells(); }
-function deleteSelected() { if (!state.selected.size) return; state.cells = state.cells.filter(cell => !state.selected.has(cell.id)); state.selected.clear(); save(); renderCells(); }
+function duplicateSelected() { const selection = state.cells.filter(cell => state.selected.has(cell.id)); if (!selection.length) return; const last = Math.max(...selection.map(cell => cellIndex(cell.id))); const copies = selection.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); state.cells = NotebookCommands.insertCells(state.cells, last + 1, copies); state.selected = new Set(copies.map(cell => cell.id)); save(); renderCells(); }
+function copySelected(remove = false) { const selected = state.cells.filter(cell => state.selected.has(cell.id)); if (!selected.length) return; state.clipboard = selected.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); if (remove) { state.cells = NotebookCommands.deleteCells(state.cells, state.selected); state.selected.clear(); } save(); renderCells(); }
+function pasteCells(afterId) { if (!state.clipboard.length) return; const cells = state.clipboard.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); const index = afterId ? cellIndex(afterId) + 1 : state.cells.length; state.cells = NotebookCommands.insertCells(state.cells, index, cells); state.selected = new Set(cells.map(cell => cell.id)); save(); renderCells(); }
+function deleteSelected() { if (!state.selected.size) return; state.cells = NotebookCommands.deleteCells(state.cells, state.selected); state.selected.clear(); save(); renderCells(); }
 function moveCells(dragIds, targetId, after = false) {
-  const ids = [...new Set(dragIds)].filter(id => getCell(id)); if (!ids.length || ids.includes(targetId)) return;
-  const moving = state.cells.filter(cell => ids.includes(cell.id));
-  const targetIndex = cellIndex(targetId); const before = state.cells.slice(0, targetIndex + (after ? 1 : 0)).filter(cell => !ids.includes(cell.id));
-  const rest = state.cells.slice(targetIndex + (after ? 1 : 0)).filter(cell => !ids.includes(cell.id));
-  state.cells = [...before, ...moving, ...rest]; save(); renderCells();
+  const targetIndex = cellIndex(targetId);
+  if (targetIndex < 0 || dragIds.includes(targetId)) return;
+  state.cells = NotebookCommands.moveCells(state.cells, dragIds, targetIndex + (after ? 1 : 0));
+  save(); renderCells();
 }
 function moveCellsToIndex(dragIds, insertionIndex) {
-  const ids = [...new Set(dragIds)].filter(id => getCell(id));
-  if (!ids.length) return;
-  const moving = state.cells.filter(cell => ids.includes(cell.id));
-  const remaining = state.cells.filter(cell => !ids.includes(cell.id));
-  const index = Math.max(0, Math.min(remaining.length, state.cells.slice(0, insertionIndex).filter(cell => !ids.includes(cell.id)).length));
-  state.cells = [...remaining.slice(0, index), ...moving, ...remaining.slice(index)];
+  state.cells = NotebookCommands.moveCells(state.cells, dragIds, insertionIndex);
   save(); renderCells();
 }
 function moveCell(dragId, targetId) { moveCells([dragId], targetId); }

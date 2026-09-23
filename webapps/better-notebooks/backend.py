@@ -6,9 +6,9 @@ import re
 
 import dataiku
 from flask import Response, jsonify, request, stream_with_context
+from backend_services import NOTEBOOK_NAME_ERROR, NotebookService, valid_notebook_name
 
 
-NOTEBOOK_NAME = re.compile(r"^[\w .-]{1,100}$", re.UNICODE)
 MAX_CHECK_SOURCE_LENGTH = 200_000
 MAX_AI_SOURCE_LENGTH = 100_000
 MAX_AI_QUESTION_LENGTH = 10_000
@@ -134,17 +134,6 @@ def configured_coding_llm_id():
         return ""
 
 
-def empty_notebook(kernel_spec):
-    return {
-        "nbformat": 4,
-        "nbformat_minor": 5,
-        "metadata": {"kernelspec": kernel_spec, "language_info": {"name": "python"}},
-        "cells": [{
-            "cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": [],
-        }],
-    }
-
-
 @app.route("/project-context", methods=["GET"])
 def get_project_context():
     """Return metadata only for the current project and its visible datasets."""
@@ -235,32 +224,24 @@ def preview_dataset(dataset_name):
 
 @app.route("/notebooks", methods=["GET"])
 def list_notebooks():
-    notebooks = [{
-        "name": item.name,
-        "language": item.language,
-        "kernelSpec": item.kernel_spec,
-    } for item in current_project().list_jupyter_notebooks(as_type="listitems")]
-    return jsonify({"notebooks": sorted(notebooks, key=lambda item: item["name"].lower())})
+    return jsonify({"notebooks": NotebookService(current_project()).list()})
 
 
 @app.route("/notebooks/<path:notebook_name>", methods=["GET"])
 def get_notebook(notebook_name):
-    content = current_project().get_jupyter_notebook(notebook_name).get_content().get_raw()
-    return jsonify({"notebook": content})
+    return jsonify({"notebook": NotebookService(current_project()).get(notebook_name)})
 
 
 @app.route("/notebooks", methods=["POST"])
 def create_notebook():
     payload = request.get_json(force=True) or {}
     name = str(payload.get("name", "")).strip()
-    if not NOTEBOOK_NAME.match(name):
-        return jsonify({"error": "Notebook names may contain letters, numbers, spaces, dots, dashes, and underscores."}), 400
+    if not valid_notebook_name(name):
+        return jsonify({"error": NOTEBOOK_NAME_ERROR}), 400
     runtime = runtime_for(payload.get("runtimeId", "dss_builtin"))
     if runtime is None:
         return jsonify({"error": "The selected Python runtime is not available."}), 400
-    project = current_project()
-    project.create_jupyter_notebook(name, empty_notebook(runtime["kernelSpec"]))
-    return jsonify({"notebook": project.get_jupyter_notebook(name).get_content().get_raw()}), 201
+    return jsonify({"notebook": NotebookService(current_project()).create(name, runtime["kernelSpec"])}), 201
 
 
 @app.route("/notebooks/<path:notebook_name>", methods=["PUT"])
@@ -270,10 +251,7 @@ def save_notebook(notebook_name):
     content = payload.get("notebook")
     if not isinstance(content, dict) or not isinstance(content.get("cells"), list):
         return jsonify({"error": "A valid Jupyter notebook document is required."}), 400
-    notebook_content = current_project().get_jupyter_notebook(notebook_name).get_content()
-    notebook_content.content = content
-    notebook_content.save()
-    return jsonify({"notebook": notebook_content.get_raw()})
+    return jsonify({"notebook": NotebookService(current_project()).save(notebook_name, content)})
 
 
 @app.route("/notebooks/<path:notebook_name>/rename", methods=["POST"])
@@ -281,15 +259,11 @@ def rename_notebook(notebook_name):
     """Rename by copy/delete; DSS has no native Jupyter-notebook rename endpoint."""
     payload = request.get_json(force=True) or {}
     next_name = str(payload.get("name", "")).strip()
-    if not NOTEBOOK_NAME.match(next_name):
-        return jsonify({"error": "Notebook names may contain letters, numbers, spaces, dots, dashes, and underscores."}), 400
+    if not valid_notebook_name(next_name):
+        return jsonify({"error": NOTEBOOK_NAME_ERROR}), 400
     if next_name == notebook_name:
         return jsonify({"name": notebook_name})
-    project = current_project()
-    source = project.get_jupyter_notebook(notebook_name)
-    content = source.get_content().get_raw()
-    project.create_jupyter_notebook(next_name, content)
-    source.delete()
+    NotebookService(current_project()).copy(notebook_name, next_name, delete_source=True)
     return jsonify({"name": next_name})
 
 
@@ -298,17 +272,14 @@ def copy_notebook(notebook_name):
     """Copy a native notebook without turning it into a browser-only draft."""
     payload = request.get_json(force=True) or {}
     next_name = str(payload.get("name", "")).strip()
-    if not NOTEBOOK_NAME.match(next_name):
-        return jsonify({"error": "Notebook names may contain letters, numbers, spaces, dots, dashes, and underscores."}), 400
-    project = current_project()
-    content = project.get_jupyter_notebook(notebook_name).get_content().get_raw()
-    project.create_jupyter_notebook(next_name, content)
-    return jsonify({"notebook": project.get_jupyter_notebook(next_name).get_content().get_raw()}), 201
+    if not valid_notebook_name(next_name):
+        return jsonify({"error": NOTEBOOK_NAME_ERROR}), 400
+    return jsonify({"notebook": NotebookService(current_project()).copy(notebook_name, next_name)}), 201
 
 
 @app.route("/notebooks/<path:notebook_name>", methods=["DELETE"])
 def delete_notebook(notebook_name):
-    current_project().get_jupyter_notebook(notebook_name).delete()
+    NotebookService(current_project()).delete(notebook_name)
     return jsonify({"deleted": notebook_name})
 
 
@@ -521,7 +492,7 @@ def create_managed_dataset():
     payload = request.get_json(force=True) or {}
     name = str(payload.get("name", "")).strip()
     connection = str(payload.get("connection", "")).strip()
-    if not NOTEBOOK_NAME.match(name):
+    if not valid_notebook_name(name):
         return jsonify({"error": "Dataset names may contain letters, numbers, spaces, dots, dashes, and underscores."}), 400
     if not connection:
         connection = "filesystem_managed"
