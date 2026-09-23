@@ -4,7 +4,9 @@ import { createNotebookState, recordHistory, resetHistory as resetNotebookHistor
 import { compareCells, loadDraft, removeDraft, saveDraft } from './recovery-drafts.js';
 import { pythonExport } from './modules/notebook-export.js';
 import { createKernelService } from './features/execution/kernel-service.js';
-import { datasetVariableName as datasetVariable, linkedDatasets as findLinkedDatasets } from './modules/dataset-integration.js';
+import { createDatasetPanel } from './features/datasets/dataset-panel.js';
+import { createDataframeExplorer } from './features/outputs/dataframe-explorer.js';
+import { createNotebookNavigation } from './features/notebooks/navigation.js';
 import { nativeDisplayMetadata, saveStatus } from './modules/dss-persistence.js';
 import { sectionModel } from './modules/markdown-sections.js';
 import { renderMarkdown } from './modules/markdown-renderer.js';
@@ -14,7 +16,9 @@ import { createDssClient } from './adapters/dss-client.js';
 import { createJupyterClient } from './adapters/jupyter-client.js';
 import { createSaveCoordinator } from './adapters/save-coordinator.js';
 import { createCellView } from './features/cells/cell-view.js';
-import { validatedLineEdits, applyLineEdits, minimalReplacementEdit, sanitizeNotebookProposal } from './features/ai/proposals.js';
+import { createDragController } from './features/cells/drag-controller.js';
+import { minimalReplacementEdit } from './features/ai/proposals.js';
+import { createAssistantFeature } from './features/ai/assistant-feature.js';
 
 const webappConfig = typeof dataiku !== 'undefined' && typeof dataiku.getWebAppConfig === 'function'
   ? dataiku.getWebAppConfig() : {};
@@ -32,7 +36,6 @@ const projectContext = { name: 'Current project', key: '', isDss: false, connect
 const dss = { enabled: false, loading: false, workspaceLoaded: false, runtimes: [], activeRuntimeId: 'dss_builtin', kernel: null };
 let lastSuccessfulSaveAt = null;
 let saveFailure = null;
-let selectedDatasetName = '';
 const diagnosticsTimers = new Map();
 let pendingRecovery = null;
 
@@ -57,8 +60,6 @@ const starterCells = [
 
 const state = createNotebookState(loadNotebooks());
 const execution = { runningAll: false, stopRequested: false };
-const dragScroll = { frame: 0, pointerY: null, container: null };
-const pointerDrag = { active: false, candidate: null, preview: null, dropIndex: null };
 const aiAssistant = { models: [], modelId: String(webappConfig.coding_llm_id || localStorage.getItem(storageKey('coding-llm-id')) || ''), available: false };
 const globalAssistant = { open: false, view: 'list', conversations: [], activeConversationId: '' };
 const cellsEl = document.querySelector('#cells');
@@ -508,299 +509,22 @@ function exportNotebook(kind) {
   downloadNotebook('py', python, 'text/x-python');
 }
 
-function linkedDatasets() { return findLinkedDatasets(state.cells, DATASETS); }
-function sqlExecutionSource(source) {
-  // SQLExecutor2 is the DSS-supported way to run notebook SQL against an
-  // explicitly selected connection, while keeping the visible cell as SQL.
-  if (!projectContext.sqlConnection) return `%sql\n${source}`;
-  return `from dataiku import SQLExecutor2\n\n_sql_executor = SQLExecutor2(connection=${JSON.stringify(projectContext.sqlConnection)})\n_sql_result = _sql_executor.query_to_df(${JSON.stringify(source)})\n_sql_result`;
-}
-
-function renderDatasets(filter = '') {
-  const query = filter.toLowerCase();
-  const matches = DATASETS.filter(dataset => dataset.name.toLowerCase().includes(query));
-  document.querySelector('#dataset-list').innerHTML = matches.length
-    ? matches.map(dataset => {
-      const columns = dataset.columns?.length ? ` · ${dataset.columns.length} columns` : '';
-      return `<button class="dataset ${dataset.name === selectedDatasetName ? 'active' : ''}" data-dataset="${escapeHTML(dataset.name)}" title="${escapeHTML(`${dataset.type || 'Dataset'}${columns}`)}"><i class="${dataset.kind}"></i><span>${escapeHTML(dataset.name)}</span></button>`;
-    }).join('')
-    : '<p class="dataset-empty">No project datasets found.</p>';
-}
-function datasetVariableName(name) { return datasetVariable(name); }
-function insertDatasetCell(dataset, mode = 'python') {
-  const cell = newCell(mode === 'sql' ? 'sql' : 'python');
-  const variable = datasetVariableName(dataset.name);
-  cell.source = mode === 'sql'
-    ? `SELECT *\nFROM ${dataset.tableName}\nLIMIT 100`
-    : `import dataiku\n\n${variable} = dataiku.Dataset("${dataset.name}").get_dataframe()\n${variable}.head()`;
-  state.cells.push(cell); save(); renderCells(); focusCell(cell.id);
-}
-function previewTableMarkup(preview) {
-  if (!preview?.columns?.length) return '<span class="dataset-preview-empty">No preview rows available.</span>';
-  return `<div class="dataset-preview-table"><table><thead><tr>${preview.columns.map(column => `<th>${escapeHTML(String(column))}</th>`).join('')}</tr></thead><tbody>${preview.rows.map(row => `<tr>${row.map(value => `<td>${escapeHTML(value == null ? '' : String(value))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
-}
-async function selectDataset(name) {
-  const dataset = DATASETS.find(item => item.name === name); if (!dataset) return;
-  selectedDatasetName = name; renderDatasets(document.querySelector('#dataset-search').value);
-  const inspector = document.querySelector('#dataset-inspector'); inspector.classList.remove('hidden');
-  inspector.innerHTML = `<span class="eyebrow">DATASET</span><strong>${escapeHTML(dataset.name)}</strong><span class="dataset-inspector-meta">${escapeHTML(dataset.type || 'Dataset')}${dataset.connection ? ` · ${escapeHTML(dataset.connection)}` : ''}</span><div class="dataset-inspector-actions"><button data-insert-dataset="${escapeHTML(dataset.name)}">+ Load Python</button>${dataset.tableName ? `<button data-insert-dataset-sql="${escapeHTML(dataset.name)}">+ Insert SQL</button>` : ''}</div><div class="dataset-schema">${dataset.columns.slice(0, 8).map(column => `<span>${escapeHTML(column.name)}<i>${escapeHTML(column.type || '')}</i></span>`).join('') || '<span>No schema available.</span>'}</div><div class="dataset-preview-loading">Loading sample…</div>`;
-  if (!projectContext.isDss) { inspector.querySelector('.dataset-preview-loading').textContent = 'Open this webapp inside DSS to preview rows.'; return; }
-  try {
-    const preview = await dssRequest(`datasets/${encodeURIComponent(dataset.name)}/preview`);
-    if (selectedDatasetName !== name) return;
-    inspector.querySelector('.dataset-preview-loading').outerHTML = previewTableMarkup(preview);
-  } catch (error) {
-    if (selectedDatasetName === name) inspector.querySelector('.dataset-preview-loading').textContent = 'Preview unavailable for this dataset.';
-  }
-}
-function renderLinkedDatasets() {
-  const container = document.querySelector('#linked-datasets');
-  if (!container) return;
-  const linked = linkedDatasets();
-  container.innerHTML = linked.length
-    ? linked.map(dataset => `<span title="Used by this notebook">● ${escapeHTML(dataset.name)}</span>`).join('')
-    : '<span class="linked-empty">No linked project datasets yet.</span>';
-}
-function renderSqlConnectionSelector() {
-  const selector = document.querySelector('#sql-executor-selector');
-  if (!selector) return;
-  const connections = projectContext.connections.filter(isSqlConnection);
-  selector.innerHTML = connections.length
-    ? connections.map(connection => `<option value="${escapeHTML(connection.name)}">${escapeHTML(connection.name)}</option>`).join('')
-    : '<option value="">No SQL connection</option>';
-  selector.value = projectContext.sqlConnection;
-  selector.title = connections.length ? 'SQL connection for SQL cells' : 'No SQL connection available in this project';
-}
-function renderAiModelSelector() {
-  const selector = document.querySelector('#ai-model-selector'); if (!selector) return;
-  if (!aiAssistant.models.length) {
-    selector.innerHTML = '<option value="">No LLM Mesh model available</option>';
-    selector.disabled = true;
-    return;
-  }
-  selector.disabled = false;
-  selector.innerHTML = aiAssistant.models.map(model => `<option value="${escapeHTML(model.id)}">${escapeHTML(model.label)}</option>`).join('');
-  selector.value = aiAssistant.models.some(model => model.id === aiAssistant.modelId) ? aiAssistant.modelId : aiAssistant.models[0].id;
-}
-async function loadAiModels() {
-  if (!isDssWebappRuntime()) { renderAiModelSelector(); return; }
-  try {
-    const payload = await dssRequest('llm-models');
-    aiAssistant.models = Array.isArray(payload.models) ? payload.models : [];
-    aiAssistant.modelId = aiAssistant.models.some(model => model.id === aiAssistant.modelId)
-      ? aiAssistant.modelId : (payload.defaultModelId || aiAssistant.models[0]?.id || '');
-    aiAssistant.available = Boolean(aiAssistant.modelId);
-    if (aiAssistant.modelId) localStorage.setItem(storageKey('coding-llm-id'), aiAssistant.modelId);
-  } catch (error) {
-    aiAssistant.models = []; aiAssistant.modelId = ''; aiAssistant.available = false;
-    console.warn('LLM Mesh discovery is unavailable.', error);
-  }
-  renderAiModelSelector();
-}
-function aiHelpMarkup(cell) {
-  if (!cell.ai?.open) return '';
-  const applying = cell.ai.loading ? '<div class="cell-ai-applying">✦ Updating this cell…</div>' : '';
-  const error = cell.ai.error ? `<div class="cell-ai-error">${escapeHTML(cell.ai.error)}</div>` : '';
-  const review = cell.ai.proposedSource && !cell.ai.loading
-    ? `<div class="cell-ai-review"><span>AI edit ready for review</span><div><button type="button" data-ai-review-action="reject" data-ai-review-cell="${escapeHTML(cell.id)}">Reject</button><button type="button" class="accept" data-ai-review-action="accept" data-ai-review-cell="${escapeHTML(cell.id)}">Accept</button></div></div>` : '';
-  return `<section class="cell-ai-panel"><header><span>✦ AI edit</span><span>${escapeHTML(aiAssistant.models.find(model => model.id === aiAssistant.modelId)?.label || 'LLM Mesh')}</span><button type="button" data-ai-close="${escapeHTML(cell.id)}" aria-label="Close AI edit">×</button></header><div class="cell-ai-prompts"><button type="button" data-ai-prompt="Fix likely bugs while preserving the intent">Fix bugs</button><button type="button" data-ai-prompt="Make this clearer and more idiomatic while preserving behaviour">Improve</button><button type="button" data-ai-prompt="Add concise documentation where useful">Document</button></div><div class="cell-ai-compose"><textarea data-ai-question="${escapeHTML(cell.id)}" placeholder="Describe the change · Enter to apply · Shift+Enter for a new line">${escapeHTML(cell.ai.question || '')}</textarea><button type="button" class="button primary" data-ai-send="${escapeHTML(cell.id)}" ${cell.ai.loading ? 'disabled' : ''}>${cell.ai.loading ? 'Applying…' : 'Apply'}</button></div>${applying}${error}${review}</section>`;
-}
-function focusAiQuestion(id) {
-  requestAnimationFrame(() => document.querySelector(`[data-id="${id}"] [data-ai-question]`)?.focus());
-}
-async function askCellAi(id, question, mode = 'rewrite') {
-  const cell = getCell(id); if (!cell) return;
-  if (!dss.enabled || !aiAssistant.available) {
-    cell.ai = { ...(cell.ai || {}), loading: false, error: 'No LLM Mesh coding model is available for this project.' };
-    renderCells(); return;
-  }
-  const baseSource = cell.source;
-  // The request is already in flight; do not retain it in the compact editor.
-  cell.ai = { ...(cell.ai || {}), open: true, question: '', mode: 'rewrite', loading: true, error: '', response: '', baseSource, proposedSource: '' };
-  renderCells();
-  try {
-    const error = cell.output?.outputs?.find(output => output.output_type === 'error');
-    let streamError = '';
-    await dssStreamRequest('ai-help/stream', { modelId: aiAssistant.modelId, notebookName: activeNotebook().name, question, mode, error: error ? `${error.ename || 'Error'}: ${error.evalue || ''}` : '', cell: { language: cell.type, source: cell.source } }, (event, payload) => {
-      if (event === 'delta') {
-        const response = `${cell.ai.response || ''}${payload.text || ''}`;
-        cell.ai = { ...cell.ai, response, proposedSource: response };
-        BetterNotebookEditor.setReviewEdits(id, minimalReplacementEdit(baseSource, response));
-      }
-      if (event === 'error') streamError = payload.error || 'LLM Mesh did not complete the request.';
-    });
-    const proposedSource = streamError ? '' : cell.ai.response;
-    cell.ai = { ...cell.ai, loading: false, response: cell.ai.response || (streamError ? '' : 'The model returned no text.'), proposedSource, error: streamError };
-  } catch (error) {
-    cell.ai = { ...cell.ai, loading: false, error: error.message || 'AI help failed.' };
-  }
-  renderCells();
-}
-function resolveCellAiReview(id, accept) {
-  const cell = getCell(id); const review = cell?.ai;
-  if (!cell || !review?.proposedSource) return;
-  if (accept && cell.source !== review.baseSource) {
-    cell.ai = { ...review, error: 'This cell changed while the AI edit was being prepared. Reject it and ask again.' };
-    renderCells(); return;
-  }
-  if (accept) {
-    cell.source = review.proposedSource; cell.output = ''; cell.meta = '';
-    cell.ai = { ...review, proposedSource: '', baseSource: '', response: '', error: '' };
-    queuePythonCheck(cell); save(); renderOutline(); renderLinkedDatasets();
-  } else {
-    cell.ai = { ...review, proposedSource: '', baseSource: '', response: '', error: '' };
-  }
-  renderCells();
-}
-function notebookAssistantSnapshot() {
-  const notebook = activeNotebook();
-  const focused = getCell(state.activeCellId);
-  return {
-    name: notebook.name,
-    language: notebook.language,
-    activeCell: focused ? { id: focused.id, type: focused.type, source: focused.source } : null,
-    selectedCellIds: [...state.selected],
-    datasets: DATASETS.map(dataset => ({ name: dataset.name, columns: (dataset.columns || []).map(column => column.name) })),
-    cells: state.cells.map(cell => ({ id: cell.id, type: cell.type, source: cell.source })),
-  };
-}
-function stagedProposal() {
-  const proposal = activeGlobalConversation()?.proposal;
-  return proposal?.notebookId === activeNotebook()?.id ? proposal : null;
-}
-function proposalLineCounts(proposal) {
-  return (proposal?.changes || []).reduce((counts, change) => {
-    const lines = source => String(source || '').split('\n').filter(Boolean).length;
-    if (change.op === 'edit_cell') change.edits.forEach(edit => { counts.added += lines(edit.replacement); counts.removed += lines(edit.expected); });
-    if (change.op === 'replace_cell') { counts.added += lines(change.source); counts.removed += lines(change.beforeSource); }
-    if (change.op === 'insert_after') counts.added += lines(change.cell.source);
-    if (change.op === 'delete_cell') counts.removed += lines(change.beforeSource);
-    if (change.op === 'create_notebook') counts.added += change.cells.reduce((sum, cell) => sum + lines(cell.source), 0);
-    return counts;
-  }, { added: 0, removed: 0 });
-}
-function proposalDiffMarkup(proposal) {
-  const counts = proposalLineCounts(proposal); const notebook = activeNotebook();
-  const extension = notebook?.remote ? 'ipynb' : 'py';
-  const actions = proposal.changes.length
-    ? '<footer><button class="button ghost" data-global-ai-reject>Reject all</button><button class="button primary" data-global-ai-accept>Accept all</button></footer>'
-    : '<p class="proposal-empty">No changes are staged. Ask for a specific edit to create a reviewable diff.</p>';
-  return `<header><div><span class="eyebrow">STAGED NOTEBOOK DIFF</span><strong>${escapeHTML(notebook?.name || 'notebook')}.${extension}</strong></div><button class="icon-button" data-global-ai-reject title="Reject all staged changes" aria-label="Reject all staged changes">×</button></header><div class="proposal-file-summary"><strong>${proposal.changes.length} staged cell change${proposal.changes.length === 1 ? '' : 's'}</strong><span class="diff-added">+${counts.added}</span><span class="diff-removed">−${counts.removed}</span></div><p>${escapeHTML(proposal.message)}${proposal.changes.length ? ' Review each change directly in the notebook.' : ''}</p>${actions}`;
-}
-function inlineProposalMarkup(change) {
-  if (change.op === 'edit_cell') return '';
-  if (change.op === 'replace_cell') return `<section class="inline-ai-review replace" data-staged-change="${escapeHTML(change.id)}"><header><span>✦ AI proposed edit</span><span class="staged-kind">${escapeHTML(change.type)}</span><div><button data-staged-action="reject" data-staged-change-id="${escapeHTML(change.id)}">Reject</button><button class="accept" data-staged-action="accept" data-staged-change-id="${escapeHTML(change.id)}">Accept</button></div></header><div class="inline-ai-diff"><pre><del>${escapeHTML(change.beforeSource)}</del><ins>${escapeHTML(change.source)}</ins></pre></div></section>`;
-  if (change.op === 'delete_cell') return `<section class="inline-ai-review delete" data-staged-change="${escapeHTML(change.id)}"><header><span>✦ AI proposed deletion</span><div><button data-staged-action="reject" data-staged-change-id="${escapeHTML(change.id)}">Keep cell</button><button class="accept danger" data-staged-action="accept" data-staged-change-id="${escapeHTML(change.id)}">Delete cell</button></div></header><pre><del>${escapeHTML(change.beforeSource)}</del></pre></section>`;
-  if (change.op === 'insert_after') return `<section class="inline-ai-review insert" data-staged-change="${escapeHTML(change.id)}"><header><span>✦ AI proposed new ${escapeHTML(change.cell.type)} cell</span><div><button data-staged-action="reject" data-staged-change-id="${escapeHTML(change.id)}">Reject</button><button class="accept" data-staged-action="accept" data-staged-change-id="${escapeHTML(change.id)}">Add cell</button></div></header><pre><ins>${escapeHTML(change.cell.source)}</ins></pre></section>`;
-  return '';
-}
-function stagedEditControlsMarkup(change) {
-  return `<div class="cell-ai-staged-controls" data-staged-change="${escapeHTML(change.id)}"><button data-staged-action="reject" data-staged-change-id="${escapeHTML(change.id)}">Reject</button><button class="accept" data-staged-action="accept" data-staged-change-id="${escapeHTML(change.id)}">Accept</button></div>`;
-}
-function globalConversationPreview(conversation) {
-  const userMessages = conversation.messages.filter(message => message.role === 'user');
-  return userMessages.length ? userMessages[userMessages.length - 1].content : 'No messages yet';
-}
-function deleteGlobalAssistantConversation(id) {
-  const existing = globalAssistant.conversations.find(conversation => conversation.id === id);
-  if (!existing) return;
-  globalAssistant.conversations = globalAssistant.conversations.filter(conversation => conversation.id !== id);
-  if (!globalAssistant.conversations.length) {
-    const replacement = { id: crypto.randomUUID(), title: 'New conversation', messages: [], proposal: null, updatedAt: Date.now() };
-    globalAssistant.conversations.push(replacement);
-  }
-  if (globalAssistant.activeConversationId === id) {
-    globalAssistant.activeConversationId = globalAssistant.conversations.slice().sort((left, right) => right.updatedAt - left.updatedAt)[0].id;
-  }
-  globalAssistant.view = 'list';
-  persistGlobalAssistantConversations(); renderCells(); renderGlobalAssistant();
-}
-function renderGlobalAssistant() {
-  const drawer = document.querySelector('#global-ai-drawer'); if (!drawer) return;
-  drawer.classList.toggle('hidden', !globalAssistant.open);
-  const conversation = activeGlobalConversation();
-  const isList = globalAssistant.view === 'list';
-  drawer.classList.toggle('conversation-list-mode', isList);
-  const browser = document.querySelector('#global-ai-conversation-browser');
-  browser.classList.toggle('hidden', !isList);
-  browser.innerHTML = `<button class="button primary global-ai-new" id="new-global-ai-conversation">+ New conversation</button>${globalAssistant.conversations.slice().sort((left, right) => right.updatedAt - left.updatedAt).map(item => `<article class="global-ai-conversation-card ${item.id === conversation.id ? 'active' : ''}"><button class="global-ai-conversation-open" data-global-ai-conversation="${escapeHTML(item.id)}"><strong>${escapeHTML(item.title || 'New conversation')}</strong><span>${escapeHTML(globalConversationPreview(item))}</span><time>${new Date(item.updatedAt).toLocaleDateString()}</time></button><button class="global-ai-conversation-delete" data-global-ai-delete="${escapeHTML(item.id)}" title="Delete conversation" aria-label="Delete conversation">⌫</button></article>`).join('')}`;
-  document.querySelector('#global-ai-title-text').textContent = isList ? 'Conversations' : (conversation.title || 'New conversation');
-  document.querySelector('#global-ai-back').classList.toggle('hidden', isList);
-  const messages = document.querySelector('#global-ai-messages');
-  messages.classList.toggle('hidden', isList);
-  messages.innerHTML = conversation.messages.map(message => `<article class="global-ai-message ${message.role}"><strong>${message.role === 'user' ? 'You' : 'Notebook AI'}</strong><div>${message.role === 'assistant' ? markdownMarkup(message.content || 'Preparing proposal…') : escapeHTML(message.content)}</div></article>`).join('') || '<p class="global-ai-empty">Ask for an explanation, a notebook-wide refactor, or a new notebook.</p>';
-  messages.scrollTop = messages.scrollHeight;
-  const proposal = document.querySelector('#global-ai-proposal');
-  const currentProposal = stagedProposal();
-  proposal.classList.toggle('hidden', isList || !currentProposal); proposal.innerHTML = currentProposal ? proposalDiffMarkup(currentProposal) : '';
-  document.querySelector('#global-ai-form').classList.toggle('hidden', isList);
-  document.querySelector('.global-ai-note').classList.toggle('hidden', isList);
-}
-function openGlobalAssistant() { globalAssistant.open = true; globalAssistant.view = 'list'; renderGlobalAssistant(); }
-function closeGlobalAssistant() { globalAssistant.open = false; renderGlobalAssistant(); }
-async function sendGlobalAssistantQuestion(question) {
-  const conversation = activeGlobalConversation();
-  if (!question || conversation.loading) return;
-  const userMessage = { role: 'user', content: question };
-  const assistantMessage = { role: 'assistant', content: '' };
-  conversation.messages.push(userMessage, assistantMessage); conversation.loading = true; conversation.proposal = null; conversation.title = conversation.messages.filter(message => message.role === 'user').length === 1 ? question.slice(0, 38) : conversation.title; conversation.updatedAt = Date.now(); persistGlobalAssistantConversations(); renderCells(); renderGlobalAssistant();
-  let streamError = '';
-  try {
-    if (!dss.enabled || !aiAssistant.available) throw new Error('No LLM Mesh coding model is available for this project.');
-    let rawProposal = null;
-    const history = conversation.messages.slice(0, -1).filter(message => String(message.content || '').trim()).slice(-12).map(message => ({ role: message.role, content: message.content }));
-    await dssStreamRequest('notebook-assistant/stream', { modelId: aiAssistant.modelId, question, history, notebook: notebookAssistantSnapshot() }, (event, payload) => {
-      if (event === 'delta') { assistantMessage.content += payload.text || ''; renderGlobalAssistant(); }
-      if (event === 'proposal') rawProposal = payload.proposal;
-      if (event === 'error') streamError = payload.error || 'Notebook AI did not complete the request.';
-    });
-    if (streamError) throw new Error(streamError);
-    if (!rawProposal) throw new Error('Notebook AI did not return a change proposal.');
-    conversation.proposal = sanitizeNotebookProposal(rawProposal, state.cells, activeNotebook()?.id);
-    renderCells();
-  } catch (error) {
-    assistantMessage.content = `Unable to prepare a proposal: ${error.message}`;
-  } finally {
-    conversation.loading = false; conversation.updatedAt = Date.now(); persistGlobalAssistantConversations(); renderGlobalAssistant();
-  }
-}
-async function applyGlobalAssistantProposal() {
-  const conversation = activeGlobalConversation(); const proposal = stagedProposal(); if (!proposal?.changes?.length) return;
-  for (const change of [...proposal.changes]) await applyGlobalAssistantProposalChange(change.id);
-}
-async function applyGlobalAssistantProposalChange(changeId) {
-  const conversation = activeGlobalConversation(); const proposal = stagedProposal();
-  const change = proposal?.changes?.find(item => item.id === changeId); if (!change) return;
-  if (change.op === 'edit_cell') {
-    const cell = getCell(change.cellId);
-    if (cell) {
-      const currentEdits = validatedLineEdits(cell.source, change.edits);
-      if (currentEdits.length !== change.edits.length) throw new Error('This cell changed after the AI proposal was created. Reject the stale proposal and ask again.');
-      cell.source = applyLineEdits(cell.source, currentEdits); cell.output = ''; cell.meta = ''; queuePythonCheck(cell); save();
-    }
-  }
-  if (change.op === 'replace_cell') { const cell = getCell(change.cellId); if (cell) { Object.assign(cell, { type: change.type, source: change.source, output: '', meta: '' }); queuePythonCheck(cell); save(); } }
-  if (change.op === 'insert_after') { const index = cellIndex(change.cellId); if (index >= 0) { state.cells.splice(index + 1, 0, { ...newCell(change.cell.type), source: change.cell.source }); save(); } }
-  if (change.op === 'delete_cell' && state.cells.length > 1) { state.cells = state.cells.filter(cell => cell.id !== change.cellId); save(); }
-  if (change.op === 'create_notebook') {
-    if (dss.enabled) {
-      const payload = await dssRequest('notebooks', { method: 'POST', body: JSON.stringify({ name: change.name, runtimeId: dss.activeRuntimeId }) });
-      const notebook = { id: change.name, name: change.name, language: 'PYTHON', cells: change.cells.map(cell => ({ ...newCell(cell.type), source: cell.source })), open: true, updatedAt: Date.now(), folderId: null, remote: true, loaded: true, dssContent: payload.notebook, runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec) };
-      state.notebooks.notebooks.push(notebook); await saveDssNotebook(notebook);
-    } else {
-      state.notebooks.notebooks.push({ id: crypto.randomUUID(), name: change.name, language: 'PYTHON', cells: change.cells.map(cell => ({ ...newCell(cell.type), source: cell.source })), open: true, updatedAt: Date.now(), folderId: null }); persistNotebooks();
-    }
-  }
-  proposal.changes = proposal.changes.filter(item => item.id !== changeId);
-  if (!proposal.changes.length) { conversation.proposal = null; conversation.messages.push({ role: 'assistant', content: 'All staged notebook changes were applied.' }); }
-  persistGlobalAssistantConversations(); renderWorkspace(); renderGlobalAssistant();
-}
-function rejectGlobalAssistantProposalChange(changeId) {
-  const conversation = activeGlobalConversation(); const proposal = stagedProposal(); if (!proposal) return;
-  proposal.changes = proposal.changes.filter(item => item.id !== changeId);
-  if (!proposal.changes.length) conversation.proposal = null;
-  persistGlobalAssistantConversations(); renderCells(); renderGlobalAssistant();
-}
+const datasetPanel = createDatasetPanel({ state, projectContext, getDatasets: () => DATASETS,
+  dssRequest, escapeHTML, newCell, save, renderCells: () => renderCells(), focusCell, isSqlConnection });
+const { sqlExecutionSource, renderDatasets, insertDatasetCell, selectDataset,
+  renderLinkedDatasets, renderSqlConnectionSelector } = datasetPanel;
+const assistantFeature = createAssistantFeature({
+  aiAssistant, globalAssistant, dss, state, storageKey, getDatasets: () => DATASETS,
+  isDssWebappRuntime, dssRequest, dssStreamRequest, activeNotebook, getCell, cellIndex, newCell,
+  escapeHTML, markdownMarkup, renderCells: () => renderCells(), renderOutline, renderLinkedDatasets,
+  renderWorkspace, setSavedState, queuePythonCheck, save, runtimeIdFor, saveDssNotebook, persistNotebooks,
+  activeGlobalConversation, persistGlobalAssistantConversations,
+});
+const { loadAiModels, aiHelpMarkup, focusAiQuestion, askCellAi,
+  resolveCellAiReview, stagedProposal, inlineProposalMarkup, stagedEditControlsMarkup,
+  deleteGlobalAssistantConversation, renderGlobalAssistant, openGlobalAssistant,
+  closeGlobalAssistant, sendGlobalAssistantQuestion, applyGlobalAssistantProposal,
+  applyGlobalAssistantProposalChange, rejectGlobalAssistantProposalChange } = assistantFeature;
 function outputMarkup(kind, cellId = '') {
   if (kind && typeof kind === 'object' && Array.isArray(kind.outputs)) {
     const rendered = [];
@@ -909,107 +633,13 @@ function renderOutline() {
     ? headings.map(heading => `<button class="outline-item level-${heading.level}" data-outline-id="${heading.cellId}"><span class="outline-section-toggle" data-collapse-heading="${heading.cellId}">${getCell(heading.cellId)?.collapsed ? '›' : '⌄'}</span>${escapeHTML(heading.title)}</button>`).join('')
     : '<p class="outline-empty">Add Markdown headings to build an outline.</p>';
 }
-function renderNotebookNavigation() {
-  const notebook = activeNotebook();
-  const recentNotebooks = [...state.notebooks.notebooks].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3);
-  const openNotebooks = state.notebooks.notebooks.filter(item => item.open);
-  const notebookButton = item => `<div class="project-notebook-row ${item.id === state.activeNotebookId ? 'active' : ''}" data-drag-notebook-id="${item.id}" draggable="true"><button class="project-notebook" data-notebook-id="${item.id}" title="${escapeHTML(item.name)}"><span class="notebook-file-icon">▣</span><span>${escapeHTML(item.name)}</span>${item.open ? '<i class="open-file-indicator" title="Open in editor"></i>' : ''}</button></div>`;
-  const folderTree = state.notebooks.folders.map(folder => `<div class="notebook-folder"><div class="folder-label" data-folder-id="${folder.id}" title="${escapeHTML(folder.name)}"><span class="folder-icon">▣</span> <strong>${escapeHTML(folder.name)}</strong></div>${state.notebooks.notebooks.filter(item => item.folderId === folder.id).map(notebookButton).join('') || '<span class="empty-folder">Empty</span>'}</div>`).join('');
-  const rootNotebooks = state.notebooks.notebooks.filter(item => !item.folderId).map(notebookButton).join('');
-  document.querySelector('#notebook-tree').innerHTML = `${folderTree}<div class="folder-label root-label" data-folder-id="root"><span class="folder-icon">▣</span> <strong>Root</strong></div>${rootNotebooks || '<span class="empty-folder">Empty</span>'}`;
-  document.querySelector('#recent-notebook-list').innerHTML = recentNotebooks.map(notebookButton).join('');
-  document.querySelector('#notebook-tabs').innerHTML = openNotebooks.map(item => `<div class="notebook-tab ${item.id === state.activeNotebookId ? 'active' : ''}" data-notebook-id="${item.id}"><button class="tab-select" aria-label="Open ${escapeHTML(item.name)}"><span class="notebook-file-icon">▣</span><span>${escapeHTML(item.name)}</span></button><button class="close-tab" aria-label="Close ${escapeHTML(item.name)}">×</button></div>`).join('');
-  document.querySelector('#notebook-title').textContent = notebook.name;
-  document.querySelector('#crumb-notebook-name').textContent = notebook.name;
-  const runtimeLabel = document.querySelector('.notebook-runbar .eyebrow');
-  if (runtimeLabel?.firstChild) runtimeLabel.firstChild.textContent = `${notebook.language} NOTEBOOK `;
-  dss.activeRuntimeId = notebook.runtimeId || dss.activeRuntimeId;
-  renderRuntimeSelector();
-}
+const notebookNavigation = createNotebookNavigation({ state, dss, activeNotebook, escapeHTML,
+  renderRuntimeSelector, resetHistory, persistNotebooks, renderWorkspace, switchNotebook,
+  flushDssSave, setSavedState, dssRequest, cellsFromDss, runtimeIdFor, cloneCells, saveCoordinator });
+const { renderNotebookNavigation, closeNotebook, renameActiveNotebook, renameNotebookInTree,
+  renameFolderInTree, copyActiveNotebook, deleteActiveNotebook, addFolder } = notebookNavigation;
 function renderWorkspace() { renderProjectContext(); renderNotebookNavigation(); renderSqlConnectionSelector(); renderDatasets(); renderLinkedDatasets(); renderCells(); }
 window.setInterval(refreshExecutionTimestamps, 5000);
-function closeNotebook(id) {
-  const openNotebooks = state.notebooks.notebooks.filter(item => item.open);
-  if (openNotebooks.length === 1) return;
-  const notebook = state.notebooks.notebooks.find(item => item.id === id); if (!notebook) return;
-  notebook.open = false;
-  if (id === state.activeNotebookId) {
-    const next = openNotebooks.find(item => item.id !== id);
-    state.activeNotebookId = next.id; state.notebooks.activeNotebookId = next.id; state.cells = next.cells; state.selected.clear(); state.activeCellId = null; resetHistory();
-  }
-  persistNotebooks(); renderWorkspace();
-}
-function renameActiveNotebook() {
-  const title = document.querySelector('#notebook-title'); const notebook = activeNotebook();
-  if (notebook.remote) { renameRemoteNotebook(notebook); return; }
-  if (title.querySelector('input')) return;
-  title.innerHTML = `<input id="notebook-rename-input" value="${escapeHTML(notebook.name)}" aria-label="Notebook name" />`;
-  const input = title.querySelector('input'); input.focus(); input.select();
-  const commit = () => { const nextName = input.value.trim(); if (nextName) { notebook.name = nextName; notebook.updatedAt = Date.now(); persistNotebooks(); } renderNotebookNavigation(); };
-  input.addEventListener('blur', commit, { once: true });
-  input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur(); if (event.key === 'Escape') { input.value = notebook.name; input.blur(); } });
-}
-async function renameRemoteNotebook(notebook) {
-  const nextName = window.prompt(`Rename “${notebook.name}”`, notebook.name)?.trim();
-  if (!nextName || nextName === notebook.name) return;
-  if (!window.confirm(`Rename “${notebook.name}” to “${nextName}”? DSS will copy the notebook, then remove the old notebook and any active session.`)) return;
-  try {
-    await flushDssSave(notebook);
-    setSavedState('Renaming in DSS…');
-    const payload = await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}/rename`, { method: 'POST', body: JSON.stringify({ name: nextName }) });
-    notebook.id = payload.name; notebook.name = payload.name; state.activeNotebookId = payload.name; state.notebooks.activeNotebookId = payload.name;
-    renderWorkspace(); setSavedState('Renamed in DSS');
-  } catch (error) { setSavedState(`DSS rename failed: ${error.message}`, true); console.warn(error); }
-}
-function renameNotebookInTree(id) {
-  const notebook = state.notebooks.notebooks.find(item => item.id === id); const row = document.querySelector(`[data-drag-notebook-id="${id}"]`); if (!notebook || !row) return;
-  if (notebook.remote) { renameRemoteNotebook(notebook); return; }
-  const button = row.querySelector('.project-notebook'); button.innerHTML = `<input class="tree-rename" value="${escapeHTML(notebook.name)}" aria-label="Notebook name" />`;
-  const input = button.querySelector('input'); input.focus(); input.select();
-  const commit = () => { const name = input.value.trim(); if (name) { notebook.name = name; notebook.updatedAt = Date.now(); persistNotebooks(); } renderNotebookNavigation(); };
-  input.addEventListener('blur', commit, { once: true }); input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur(); if (event.key === 'Escape') { input.value = notebook.name; input.blur(); } });
-}
-function renameFolderInTree(id) {
-  if (id === 'root') return; const folder = state.notebooks.folders.find(item => item.id === id); const label = document.querySelector(`[data-folder-id="${id}"]`); if (!folder || !label) return;
-  label.innerHTML = `<span class="folder-icon">▣</span><input class="tree-rename" value="${escapeHTML(folder.name)}" aria-label="Folder name" />`;
-  const input = label.querySelector('input'); input.focus(); input.select();
-  const commit = () => { const name = input.value.trim(); if (name) { folder.name = name; persistNotebooks(); } renderNotebookNavigation(); };
-  input.addEventListener('blur', commit, { once: true }); input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur(); if (event.key === 'Escape') { input.value = folder.name; input.blur(); } });
-}
-async function copyActiveNotebook() {
-  const source = activeNotebook();
-  if (source.remote) {
-    const name = window.prompt(`Copy “${source.name}” as`, `Copy of ${source.name}`)?.trim();
-    if (!name) return;
-    try {
-      await flushDssSave(source);
-      setSavedState('Copying in DSS…');
-      const payload = await dssRequest(`notebooks/${encodeURIComponent(source.name)}/copy`, { method: 'POST', body: JSON.stringify({ name }) });
-      const copy = { id: name, name, language: 'PYTHON', cells: cellsFromDss(payload.notebook), open: true, updatedAt: Date.now(), folderId: source.folderId, remote: true, loaded: true, dssContent: payload.notebook, runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec) };
-      state.notebooks.notebooks.push(copy); await switchNotebook(copy.id); setSavedState('Copied in DSS');
-    } catch (error) { setSavedState(`DSS copy failed: ${error.message}`, true); console.warn(error); }
-    return;
-  }
-  const copy = { ...source, id: crypto.randomUUID(), name: `Copy of ${source.name}`, cells: cloneCells(source.cells), open: true, updatedAt: Date.now() }; state.notebooks.notebooks.push(copy); switchNotebook(copy.id);
-}
-async function deleteActiveNotebook() {
-  const notebook = activeNotebook();
-  if (notebook.remote) {
-    const next = state.notebooks.notebooks.find(item => item.id !== notebook.id);
-    if (!next) { setSavedState('Create another notebook before deleting the last open notebook'); return; }
-    if (!window.confirm(`Permanently delete native DSS notebook “${notebook.name}”? This also stops active sessions.`)) return;
-    try {
-      await saveCoordinator.remove(notebook);
-      setSavedState('Deleting from DSS…');
-      await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`, { method: 'DELETE' });
-      state.notebooks.notebooks = state.notebooks.notebooks.filter(item => item.id !== notebook.id);
-      state.activeNotebookId = next.id; await switchNotebook(next.id); renderWorkspace(); setSavedState('Deleted from DSS');
-    } catch (error) { setSavedState(`DSS delete failed: ${error.message}`, true); console.warn(error); }
-    return;
-  }
-  if (!window.confirm(`Delete “${notebook.name}” from this prototype workspace?`)) return; state.notebooks.notebooks = state.notebooks.notebooks.filter(item => item.id !== notebook.id); if (!state.notebooks.notebooks.length) return; const next = state.notebooks.notebooks[0]; state.activeNotebookId = next.id; state.cells = next.cells; state.selected.clear(); state.activeCellId = null; resetHistory(); persistNotebooks(); renderWorkspace();
-}
-function addFolder() { const modal = document.querySelector('#folder-modal'); modal.classList.remove('hidden'); requestAnimationFrame(() => document.querySelector('#folder-name-input').focus()); }
 function updateCell(id, patch) { state.cells = NotebookCommands.updateCell(state.cells, id, patch); const cell = getCell(id); if (!cell) return; save(); queuePythonCheck(cell); renderOutline(); renderLinkedDatasets(); }
 function insertAfter(id, cell = newCell()) { state.cells = NotebookCommands.insertCells(state.cells, cellIndex(id) + 1, [cell]); save(); renderCells(); focusCell(cell.id); }
 function focusCell(id, preventScroll = false) {
@@ -1060,52 +690,9 @@ function duplicateSelected() { const selection = state.cells.filter(cell => stat
 function copySelected(remove = false) { const selected = state.cells.filter(cell => state.selected.has(cell.id)); if (!selected.length) return; state.clipboard = selected.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); if (remove) { state.cells = NotebookCommands.deleteCells(state.cells, state.selected); state.selected.clear(); } save(); renderCells(); }
 function pasteCells(afterId) { if (!state.clipboard.length) return; const cells = state.clipboard.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); const index = afterId ? cellIndex(afterId) + 1 : state.cells.length; state.cells = NotebookCommands.insertCells(state.cells, index, cells); state.selected = new Set(cells.map(cell => cell.id)); save(); renderCells(); }
 function deleteSelected() { if (!state.selected.size) return; state.cells = NotebookCommands.deleteCells(state.cells, state.selected); state.selected.clear(); save(); renderCells(); }
-function moveCells(dragIds, targetId, after = false) {
-  const targetIndex = cellIndex(targetId);
-  if (targetIndex < 0 || dragIds.includes(targetId)) return;
-  state.cells = NotebookCommands.moveCells(state.cells, dragIds, targetIndex + (after ? 1 : 0));
-  save(); renderCells();
-}
 function moveCellsToIndex(dragIds, insertionIndex) {
   state.cells = NotebookCommands.moveCells(state.cells, dragIds, insertionIndex);
   save(); renderCells();
-}
-function moveCell(dragId, targetId) { moveCells([dragId], targetId); }
-function scrollableDragContainer(start) {
-  let node = start instanceof Element ? start : cellsEl;
-  while (node && node !== document.body && node !== document.documentElement) {
-    const overflowY = getComputedStyle(node).overflowY;
-    if (/(auto|scroll)/.test(overflowY) && node.scrollHeight > node.clientHeight) return node;
-    node = node.parentElement;
-  }
-  return document.scrollingElement || document.documentElement;
-}
-function stopDragAutoScroll() {
-  if (dragScroll.frame) cancelAnimationFrame(dragScroll.frame);
-  dragScroll.frame = 0; dragScroll.pointerY = null; dragScroll.container = null;
-}
-function runDragAutoScroll() {
-  if (!state.dragIds.length || dragScroll.pointerY == null) { stopDragAutoScroll(); return; }
-  const container = dragScroll.container || document.scrollingElement || document.documentElement;
-  const isDocument = container === document.body || container === document.documentElement || container === document.scrollingElement;
-  const bounds = isDocument ? { top: 0, bottom: window.innerHeight } : container.getBoundingClientRect();
-  const edge = Math.min(120, Math.max(72, (bounds.bottom - bounds.top) * .12));
-  const topDistance = dragScroll.pointerY - bounds.top;
-  const bottomDistance = bounds.bottom - dragScroll.pointerY;
-  let speed = 0;
-  if (topDistance < edge) speed = -Math.ceil(4 + 24 * (1 - Math.max(0, topDistance) / edge));
-  else if (bottomDistance < edge) speed = Math.ceil(4 + 24 * (1 - Math.max(0, bottomDistance) / edge));
-  if (speed) {
-    if (isDocument) window.scrollBy(0, speed);
-    else container.scrollTop += speed;
-  }
-  dragScroll.frame = requestAnimationFrame(runDragAutoScroll);
-}
-function updateDragAutoScroll(event) {
-  if (!state.dragIds.length) return;
-  dragScroll.pointerY = event.clientY;
-  dragScroll.container = scrollableDragContainer(event.target);
-  if (!dragScroll.frame) dragScroll.frame = requestAnimationFrame(runDragAutoScroll);
 }
 async function runRelative(id, direction) {
   const index = cellIndex(id); const range = direction === 'above' ? state.cells.slice(0, index + 1) : state.cells.slice(index);
@@ -1213,61 +800,9 @@ cellsEl.addEventListener('focusin', event => { const cell = event.target.closest
 // Markdown stays in edit mode after it is opened. Running the cell explicitly
 // renders it again, so cell controls remain reachable while editing.
 cellsEl.addEventListener('click', event => { const button = event.target.closest('[data-insert-after]'); if (button) insertAfter(button.dataset.insertAfter, newCell(button.dataset.insertType)); });
-function clearPointerDrag() {
-  pointerDrag.preview?.remove(); pointerDrag.preview = null;
-  pointerDrag.active = false; pointerDrag.candidate = null; pointerDrag.dropIndex = null;
-  stopDragAutoScroll(); state.dragId = null; state.dragIds = [];
-  document.querySelectorAll('.cell.dragging, .cell.drop-target, .cell-insert-gap.drop-target').forEach(node => node.classList.remove('dragging', 'drop-target', 'drop-after'));
-}
-function setPointerDropTarget(index) {
-  pointerDrag.dropIndex = Number.isFinite(index) ? index : null;
-  document.querySelectorAll('.cell.drop-target, .cell-insert-gap.drop-target').forEach(node => node.classList.remove('drop-target', 'drop-after'));
-  if (pointerDrag.dropIndex == null) return;
-  document.querySelector(`.cell-insert-gap[data-drop-index="${pointerDrag.dropIndex}"]`)?.classList.add('drop-target');
-}
-function beginPointerDrag(event) {
-  const handle = event.target.closest('.drag-handle'); const cell = handle?.closest('.cell');
-  if (!cell || event.button !== 0) return;
-  event.preventDefault();
-  const bounds = cell.getBoundingClientRect();
-  pointerDrag.candidate = { id: cell.dataset.id, x: event.clientX, y: event.clientY, offsetX: event.clientX - bounds.left, offsetY: event.clientY - bounds.top, pointerId: event.pointerId, cell };
-  handle.setPointerCapture?.(event.pointerId);
-  activatePointerDrag(event);
-  updatePointerDrag(event);
-}
-function activatePointerDrag(event) {
-  const candidate = pointerDrag.candidate; if (!candidate || pointerDrag.active) return;
-  pointerDrag.active = true;
-  state.dragId = candidate.id; state.dragIds = state.selected.has(candidate.id) ? [...state.selected] : [candidate.id];
-  state.dragIds.forEach(id => document.querySelector(`[data-id="${id}"]`)?.classList.add('dragging'));
-  // Cloning a mounted CodeMirror tree makes the first drag frame expensive.
-  // Keep the source cell visible and use a deliberately small, cheap preview.
-  const source = getCell(candidate.id)?.source?.trim().split('\n')[0] || 'Empty cell';
-  const preview = document.createElement('div'); preview.className = 'cell-drag-preview';
-  preview.innerHTML = `<span>Moving ${state.dragIds.length > 1 ? `${state.dragIds.length} cells` : 'cell'}</span><strong>${escapeHTML(source.slice(0, 72))}</strong>`;
-  preview.style.width = `${Math.min(candidate.cell.getBoundingClientRect().width, 360)}px`; document.body.appendChild(preview); pointerDrag.preview = preview;
-  dragScroll.container = scrollableDragContainer(candidate.cell);
-}
-function updatePointerDrag(event) {
-  const candidate = pointerDrag.candidate; if (!candidate || event.pointerId !== candidate.pointerId) return;
-  activatePointerDrag(event); if (!pointerDrag.active) return;
-  pointerDrag.preview.style.left = `${event.clientX - candidate.offsetX}px`; pointerDrag.preview.style.top = `${event.clientY - candidate.offsetY}px`;
-  updateDragAutoScroll(event);
-  const target = document.elementFromPoint(event.clientX, event.clientY);
-  const gap = target?.closest?.('.cell-insert-gap[data-drop-index]');
-  if (gap) { setPointerDropTarget(Number(gap.dataset.dropIndex)); return; }
-  setPointerDropTarget(null);
-}
-function finishPointerDrag(event) {
-  const candidate = pointerDrag.candidate; if (!candidate || event.pointerId !== candidate.pointerId) return;
-  const dropIndex = pointerDrag.dropIndex; const ids = [...state.dragIds]; const active = pointerDrag.active;
-  clearPointerDrag();
-  if (active && dropIndex != null) moveCellsToIndex(ids, dropIndex);
-}
-cellsEl.addEventListener('pointerdown', beginPointerDrag);
-document.addEventListener('pointermove', updatePointerDrag);
-document.addEventListener('pointerup', finishPointerDrag);
-document.addEventListener('pointercancel', clearPointerDrag);
+const dragController = createDragController({ cellsEl, state, getCell, escapeHTML, moveCellsToIndex });
+dragController.bindEvents();
+const clearPointerDrag = () => dragController.clear();
 
 function renderExecutionControls() {
   document.querySelector('#run-all').disabled = execution.runningAll;
@@ -1360,42 +895,7 @@ document.querySelector('#executor-selector').addEventListener('change', async ev
     setSavedState(`Runtime switch failed: ${error.message}`, true); console.warn(error);
   } finally { event.target.disabled = false; }
 });
-document.querySelector('#ai-model-selector')?.addEventListener('change', event => {
-  aiAssistant.modelId = event.target.value;
-  if (aiAssistant.modelId) localStorage.setItem(storageKey('coding-llm-id'), aiAssistant.modelId);
-  setSavedState(`AI help model: ${aiAssistant.models.find(model => model.id === aiAssistant.modelId)?.label || aiAssistant.modelId}`);
-});
-document.querySelector('#global-ai-button')?.addEventListener('click', openGlobalAssistant);
-document.querySelector('#close-global-ai')?.addEventListener('click', closeGlobalAssistant);
-document.querySelector('#global-ai-back')?.addEventListener('click', () => { globalAssistant.view = 'list'; renderGlobalAssistant(); });
-document.querySelector('#global-ai-conversation-browser')?.addEventListener('click', event => {
-  if (event.target.closest('#new-global-ai-conversation')) {
-    const conversation = { id: crypto.randomUUID(), title: 'New conversation', messages: [], proposal: null, updatedAt: Date.now() };
-    globalAssistant.conversations.push(conversation); globalAssistant.activeConversationId = conversation.id; globalAssistant.view = 'conversation'; persistGlobalAssistantConversations(); renderCells(); renderGlobalAssistant(); requestAnimationFrame(() => document.querySelector('#global-ai-input')?.focus());
-  }
-  const deleteButton = event.target.closest('[data-global-ai-delete]');
-  if (deleteButton) { deleteGlobalAssistantConversation(deleteButton.dataset.globalAiDelete); return; }
-  const conversationButton = event.target.closest('[data-global-ai-conversation]');
-  if (conversationButton) { globalAssistant.activeConversationId = conversationButton.dataset.globalAiConversation; globalAssistant.view = 'conversation'; persistGlobalAssistantConversations(); renderCells(); renderGlobalAssistant(); requestAnimationFrame(() => document.querySelector('#global-ai-input')?.focus()); }
-});
-document.querySelector('#global-ai-form')?.addEventListener('submit', event => { event.preventDefault(); const input = document.querySelector('#global-ai-input'); const question = input?.value.trim(); if (!question) return; input.value = ''; sendGlobalAssistantQuestion(question); });
-document.querySelector('#global-ai-input')?.addEventListener('keydown', event => {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
-  event.preventDefault();
-  document.querySelector('#global-ai-form')?.requestSubmit();
-});
-document.querySelector('#global-ai-proposal')?.addEventListener('click', async event => {
-  if (event.target.closest('[data-global-ai-reject]')) { activeGlobalConversation().proposal = null; persistGlobalAssistantConversations(); renderCells(); renderGlobalAssistant(); }
-  if (event.target.closest('[data-global-ai-accept]')) { try { await applyGlobalAssistantProposal(); } catch (error) { setSavedState(`Could not apply AI proposal: ${error.message}`, true); } }
-});
-document.addEventListener('click', async event => {
-  const action = event.target.closest('[data-staged-action]'); if (!action) return;
-  event.preventDefault(); event.stopPropagation();
-  try {
-    if (action.dataset.stagedAction === 'accept') await applyGlobalAssistantProposalChange(action.dataset.stagedChangeId);
-    if (action.dataset.stagedAction === 'reject') rejectGlobalAssistantProposalChange(action.dataset.stagedChangeId);
-  } catch (error) { setSavedState(`Could not apply staged AI change: ${error.message}`, true); }
-});
+assistantFeature.bindEvents();
 document.querySelector('#sql-executor-selector').addEventListener('change', event => {
   projectContext.sqlConnection = event.target.value;
   if (projectContext.sqlConnection) projectContext.managedConnection = projectContext.sqlConnection;
@@ -1498,54 +998,8 @@ document.querySelector('#outline-list').addEventListener('click', event => {
   document.querySelector(`[data-id="${event.target.closest('[data-outline-id]')?.dataset.outlineId}"]`)?.scrollIntoView({ behavior:'smooth', block:'center' });
 });
 document.querySelector('#dismiss-notice').addEventListener('click', event => event.target.closest('.notice').remove());
-function filterDataframe(section, query) {
-  const normalized = query.trim().toLowerCase();
-  section.querySelectorAll('tbody tr').forEach(row => { row.hidden = Boolean(normalized) && !row.textContent.toLowerCase().includes(normalized); });
-}
-function sortDataframe(table, column) {
-  const body = table.tBodies[0]; const rows = [...body.rows];
-  const direction = table.dataset.sortColumn === String(column) && table.dataset.sortDirection === 'asc' ? 'desc' : 'asc';
-  rows.sort((left, right) => left.cells[column].textContent.localeCompare(right.cells[column].textContent, undefined, { numeric: true }));
-  if (direction === 'desc') rows.reverse(); rows.forEach(row => body.append(row));
-  table.dataset.sortColumn = String(column); table.dataset.sortDirection = direction;
-}
-function chartDataframe(section) {
-  const existing = section.querySelector('.dataframe-chart'); if (existing) { existing.remove(); return; }
-  const table = section.querySelector('table'); const headers = [...table.tHead.rows[0].cells].slice(1).map(cell => cell.textContent);
-  const rows = [...table.tBodies[0].rows].slice(0, 12).filter(row => !row.hidden);
-  const numericColumn = headers.findIndex((_, index) => rows.some(row => Number.parseFloat(row.cells[index + 1]?.textContent.replace(/[^0-9.-]/g, '')) === Number.parseFloat(row.cells[index + 1]?.textContent.replace(/[^0-9.-]/g, ''))));
-  if (numericColumn < 0 || !rows.length) { setSavedState('No numeric column is available for a quick chart', true); return; }
-  const values = rows.map(row => Number.parseFloat(row.cells[numericColumn + 1].textContent.replace(/[^0-9.-]/g, '')) || 0); const max = Math.max(...values, 1);
-  const categoryColumn = headers.findIndex((_, index) => index !== numericColumn && rows.some(row => row.cells[index + 1]?.textContent));
-  const chart = document.createElement('div'); chart.className = 'dataframe-chart';
-  chart.innerHTML = `<strong>${escapeHTML(headers[numericColumn])}</strong>${rows.map((row, index) => `<div><span title="${escapeHTML(categoryColumn >= 0 ? row.cells[categoryColumn + 1].textContent : String(index + 1))}">${escapeHTML(categoryColumn >= 0 ? row.cells[categoryColumn + 1].textContent : String(index + 1))}</span><i><b style="width:${Math.max(2, values[index] / max * 100)}%"></b></i><em>${escapeHTML(String(values[index]))}</em></div>`).join('')}`;
-  section.append(chart);
-}
-async function createDatasetFromDataframe(cellId) {
-  if (!dss.enabled || !projectContext.isDss) { setSavedState('Create datasets is available inside DSS', true); return; }
-  const cell = getCell(cellId);
-  const inferred = cell?.source.match(/([A-Za-z_]\w*)\.(?:head|tail|sample|describe)\s*\(/)?.[1]
-    || cell?.source.match(/^\s*([A-Za-z_]\w*)\s*=/m)?.[1] || 'df';
-  const datasetName = window.prompt(`Create a managed dataset from ${inferred}`, `${inferred}_output`)?.trim();
-  if (!datasetName) return;
-  try {
-    setSavedState('Creating managed dataset in DSS…');
-    await dssRequest('datasets', { method: 'POST', body: JSON.stringify({ name: datasetName, connection: projectContext.managedConnection }) });
-    const writeCell = newCell('python');
-    writeCell.source = `# Materialize ${inferred} as the managed dataset ${datasetName}\noutput_dataset = dataiku.Dataset("${datasetName}")\noutput_dataset.write_with_schema(${inferred})`;
-    insertAfter(cellId, writeCell);
-    await loadProjectContext();
-    setSavedState(`Created ${datasetName}; run the inserted write cell to populate it`);
-  } catch (error) { setSavedState(`Dataset creation failed: ${error.message}`, true); console.warn(error); }
-}
-cellsEl.addEventListener('input', event => { const filter = event.target.closest('.dataframe-filter input'); if (filter) filterDataframe(filter.closest('.dataframe-output'), filter.value); });
-cellsEl.addEventListener('click', event => {
-  const copyError = event.target.closest('[data-copy-error]'); if (copyError) { const text = copyError.closest('.error-output')?.querySelector('.error-copy-source')?.value || ''; navigator.clipboard?.writeText(text); setSavedState('Error copied to clipboard'); return; }
-  const header = event.target.closest('[data-sort-column]'); if (header) { sortDataframe(header.closest('table'), Number(header.dataset.sortColumn)); return; }
-  const createDataset = event.target.closest('[data-create-dataset-from-cell]'); if (createDataset) { createDatasetFromDataframe(createDataset.dataset.createDatasetFromCell); return; }
-  const chart = event.target.closest('.chart-dataframe'); if (chart) { chartDataframe(chart.closest('.dataframe-output')); return; }
-  const explore = event.target.closest('.explore-dataframe'); if (explore) { const section = explore.closest('.dataframe-output'); document.querySelector('#dataframe-modal-content').innerHTML = section.outerHTML; document.querySelector('#dataframe-modal').classList.remove('hidden'); }
-});
+createDataframeExplorer({ cellsEl, dss, projectContext, getCell, escapeHTML, setSavedState,
+  dssRequest, newCell, insertAfter, loadProjectContext }).bindEvents();
 function revealCell(id) {
   const cell = getCell(id); if (!cell) return;
   const sections = sectionModel(state.cells);
@@ -1621,6 +1075,11 @@ document.addEventListener('keydown', async event => {
 });
 
 async function startDssIntegration() {
+  if (window.location.pathname.endsWith('/standalone.html')) {
+    dss.loading = false;
+    setSavedState('Saved locally');
+    return;
+  }
   dss.loading = true;
   setSavedState('Connecting to DSS project…');
   const deadline = Date.now() + 5000;

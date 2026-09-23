@@ -48,8 +48,9 @@ without becoming coupled to the whole webapp:
 - `adapters/` owns browser transport and persistence mechanics. The save
   coordinator debounces each notebook independently and serializes writes.
 - `features/` contains the cell renderer, kernel session service, and AI
-  proposal validation. Features receive callbacks rather than access to global
-  browser or DSS state.
+  proposal validation, assistant workflow, dataset panel, dataframe explorer,
+  notebook navigation, and cell drag controller. Features receive callbacks
+  rather than access to global DSS state.
 - `backend_services.py` owns native DSS notebook operations; Flask routes only
   parse requests and map service results to responses.
 

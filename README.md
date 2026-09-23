@@ -40,7 +40,9 @@ needed for the current UI workflow.
 
 The Dataiku webapp ships its editor and rich-output renderers bundled directly
 into the checked-in `webapps/better-notebooks/app.js`, so DSS never needs a
-CDN. The editable application source is `webapps/better-notebooks/app-runtime.js`.
+CDN. This generated file is large because it contains CodeMirror, Plotly, and
+Vega. Edit `app-runtime.js` and its `domain/`, `adapters/`, and `features/`
+modules, then rebuild the bundle.
 After editing it or its supporting modules, run:
 
 ```bash
