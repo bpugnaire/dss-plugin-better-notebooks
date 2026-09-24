@@ -1,7 +1,7 @@
 {
   "meta": {
     "label": "Better Notebooks",
-    "description": "A modern notebook workspace prototype for a Dataiku project.",
+    "description": "A modern notebook workspace for a Dataiku project.",
     "icon": "icon-book"
   },
   "baseType": "STANDARD",

@@ -14,7 +14,7 @@
         <button class="new-button" id="new-notebook-button"><span>+</span> New notebook</button>
 
         <div class="sidebar-section explorer-section">
-          <div class="section-label"><button class="section-toggle" id="notebooks-section-toggle" aria-expanded="true"><span>NOTEBOOKS</span><span>⌄</span></button><div class="explorer-actions"><button class="icon-button small" id="new-folder-button" title="New theoretical folder" aria-label="New folder">▱+</button><button class="icon-button small" id="copy-notebook-button" title="Copy active notebook" aria-label="Copy active notebook">⧉</button><button class="icon-button small" id="delete-notebook-button" title="Delete active notebook" aria-label="Delete active notebook">⌫</button></div></div>
+          <div class="section-label"><button class="section-toggle" id="notebooks-section-toggle" aria-expanded="true"><span>NOTEBOOKS</span><span>⌄</span></button><div class="explorer-actions"><button class="icon-button small" id="new-folder-button" title="New folder" aria-label="New folder">▱+</button><button class="icon-button small" id="copy-notebook-button" title="Copy active notebook" aria-label="Copy active notebook">⧉</button><button class="icon-button small" id="delete-notebook-button" title="Delete active notebook" aria-label="Delete active notebook">⌫</button></div></div>
           <div class="notebook-tree-scroll"><div id="notebook-tree" class="notebook-list"></div></div>
         </div>
 
@@ -29,12 +29,12 @@
         </div>
 
         <div class="sidebar-project-context">
-          <div class="sidebar-project-path"><span>PROJECT</span><strong id="crumb-project-name">Current project</strong><em id="crumb-notebook-name">Explore customer behaviour</em></div>
-          <div class="sidebar-project-actions"><span class="saved-state" id="saved-state">Saved locally</span><button class="icon-button small hidden" id="retry-save" title="Retry save" aria-label="Retry save">↻</button><button class="icon-button" id="settings-button" title="Notebook settings" aria-label="Notebook settings">⚙</button><button class="avatar" aria-label="Profile">BP</button></div>
+          <div class="sidebar-project-path"><span>PROJECT</span><strong id="crumb-project-name">Current project</strong><em id="crumb-notebook-name"></em></div>
+          <div class="sidebar-project-actions"><span class="saved-state" id="saved-state">Connecting to DSS…</span><button class="icon-button small hidden" id="retry-save" title="Retry save" aria-label="Retry save">↻</button><button class="icon-button" id="settings-button" title="Notebook settings" aria-label="Notebook settings">⚙</button><button class="avatar" aria-label="Profile">BP</button></div>
         </div>
         <div class="sidebar-footer">
           <div class="offline-dot"></div>
-          <span>Local prototype</span>
+          <span>DSS notebook workspace</span>
         </div>
         </div>
       </aside>
@@ -66,12 +66,12 @@
         </section>
         <section class="notebook-head">
           <div>
-            <h1 class="notebook-title-row"><span id="notebook-title" tabindex="0" title="Double-click to rename">Explore customer behaviour</span><button class="rename-notebook" id="rename-notebook-button" title="Rename notebook" aria-label="Rename notebook">✎</button></h1>
-            <p id="notebook-subtitle">Browser-local notebook workspace</p>
+            <h1 class="notebook-title-row"><span id="notebook-title" tabindex="0" title="Double-click to rename">Loading notebooks…</span><button class="rename-notebook" id="rename-notebook-button" title="Rename notebook" aria-label="Rename notebook">✎</button></h1>
+            <p id="notebook-subtitle">Waiting for DSS project</p>
           </div>
         </section>
 
-        <div class="notice"><span>✦</span><span id="runtime-notice"><strong>Browser preview.</strong> Run outputs are illustrative until this webapp is opened inside DSS.</span><button id="dismiss-notice" aria-label="Dismiss notice">×</button></div>
+        <div class="notice"><span>✦</span><span id="runtime-notice"><strong>Connecting to DSS.</strong> Notebook and dataset controls become available after project discovery.</span><button id="dismiss-notice" aria-label="Dismiss notice">×</button></div>
 
         <section class="batch-toolbar hidden" id="batch-toolbar" aria-live="polite">
           <span id="selection-count">0 selected</span>

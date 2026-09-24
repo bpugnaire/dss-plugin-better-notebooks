@@ -6,11 +6,13 @@ import { pythonExport } from './modules/notebook-export.js';
 import { createKernelService } from './features/execution/kernel-service.js';
 import { createDatasetPanel } from './features/datasets/dataset-panel.js';
 import { createDataframeExplorer } from './features/outputs/dataframe-explorer.js';
+import { createOutputRenderer } from './features/outputs/output-renderer.js';
 import { createNotebookNavigation } from './features/notebooks/navigation.js';
+import { bindPanelLayout } from './features/layout/panels.js';
 import { nativeDisplayMetadata, saveStatus } from './modules/dss-persistence.js';
 import { sectionModel } from './modules/markdown-sections.js';
 import { renderMarkdown } from './modules/markdown-renderer.js';
-import { cellsFromDocument, documentFromNotebook, sourceText } from './domain/notebook-document.js';
+import { cellsFromDocument, documentFromNotebook } from './domain/notebook-document.js';
 import * as NotebookCommands from './domain/notebook-commands.js';
 import { createDssClient } from './adapters/dss-client.js';
 import { createJupyterClient } from './adapters/jupyter-client.js';
@@ -25,40 +27,15 @@ const webappConfig = typeof dataiku !== 'undefined' && typeof dataiku.getWebAppC
 const storageNamespace = String(webappConfig.storage_namespace || 'better-notebooks').replace(/[^a-z0-9_-]/gi, '-');
 const storageKey = suffix => `${storageNamespace}-${suffix}`;
 
-let DATASETS = [
-  { name: 'customers_enriched', kind: 'blue' },
-  { name: 'orders_clean', kind: 'orange' },
-  { name: 'web_sessions', kind: 'purple' },
-  { name: 'product_catalog', kind: 'blue' },
-  { name: 'support_tickets', kind: 'orange' },
-];
-const projectContext = { name: 'Current project', key: '', isDss: false, connections: [], sqlConnection: '', managedConnection: 'filesystem_managed' };
-const dss = { enabled: false, loading: false, workspaceLoaded: false, runtimes: [], activeRuntimeId: 'dss_builtin', kernel: null };
+let DATASETS = [];
+const projectContext = { name: 'Current project', key: '', isDss: false, error: false, connections: [], sqlConnection: '', managedConnection: 'filesystem_managed' };
+const dss = { enabled: false, loading: false, workspaceLoaded: false, error: false, runtimes: [], activeRuntimeId: 'dss_builtin', kernel: null };
 let lastSuccessfulSaveAt = null;
 let saveFailure = null;
 const diagnosticsTimers = new Map();
 let pendingRecovery = null;
 
-const TABLE = {
-  columns: [['customer_id', 'string'], ['country', 'string'], ['orders', 'int'], ['lifetime_value', 'decimal'], ['last_order', 'date']],
-  rows: [
-    ['CUS-10423', 'France', '12', '$1,849.50', '2026-08-29'],
-    ['CUS-10781', 'United Kingdom', '9', '$1,224.00', '2026-08-27'],
-    ['CUS-11056', 'Germany', '7', '$976.20', '2026-08-31'],
-    ['CUS-11402', 'France', '6', '$845.90', '2026-08-30'],
-    ['CUS-11987', 'Spain', '5', '$642.00', '2026-08-22'],
-    ['CUS-12219', 'Italy', '4', '$515.75', '2026-08-28'],
-  ]
-};
-
-const starterCells = [
-  { id: crypto.randomUUID(), type: 'markdown', source: '# Customer behaviour exploration\nA quick investigation of customer purchase patterns, using project datasets.', meta: '' },
-  { id: crypto.randomUUID(), type: 'python', source: 'import dataiku\nimport pandas as pd\n\ncustomers = dataiku.Dataset("customers_enriched").get_dataframe()\ncustomers.head()', meta: 'Ran just now · 0.41s', output: 'table' },
-  { id: crypto.randomUUID(), type: 'sql', source: 'SELECT\n  country,\n  COUNT(*) AS customers,\n  ROUND(AVG(lifetime_value), 2) AS avg_ltv\nFROM customers_enriched\nGROUP BY 1\nORDER BY customers DESC', meta: 'Ran just now · 0.18s', output: 'query' },
-  { id: crypto.randomUUID(), type: 'python', source: '# Try a quick check\ncustomers.isna().sum().sort_values(ascending=False).head(10)', meta: '' },
-];
-
-const state = createNotebookState(loadNotebooks());
+const state = createNotebookState({ activeNotebookId: null, folders: [], notebooks: [] });
 const execution = { runningAll: false, stopRequested: false };
 const aiAssistant = { models: [], modelId: String(webappConfig.coding_llm_id || localStorage.getItem(storageKey('coding-llm-id')) || ''), available: false };
 const globalAssistant = { open: false, view: 'list', conversations: [], activeConversationId: '' };
@@ -89,35 +66,6 @@ function persistGlobalAssistantConversations() {
 Object.assign(globalAssistant, loadGlobalAssistantConversations());
 function activeGlobalConversation() { return globalAssistant.conversations.find(conversation => conversation.id === globalAssistant.activeConversationId) || globalAssistant.conversations[0]; }
 
-function loadCells() {
-  try { return JSON.parse(localStorage.getItem(storageKey('cells'))) || starterCells; }
-  catch { return starterCells; }
-}
-function cloneCells(cells) { return NotebookCommands.cloneCells(cells); }
-function loadNotebooks() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey('notebooks')));
-    // Native DSS notebooks must always be rehydrated from DSS. Keeping them in
-    // browser storage can render an obsolete one-cell copy and, worse, save it
-    // back before the project discovery calls have completed.
-    const localNotebooks = saved?.notebooks?.filter(notebook => !notebook.remote) || [];
-    if (localNotebooks.length) return {
-      ...saved,
-      activeNotebookId: localNotebooks.some(notebook => notebook.id === saved.activeNotebookId) ? saved.activeNotebookId : localNotebooks[0].id,
-      folders: saved.folders ?? [],
-      notebooks: localNotebooks.map(notebook => ({ ...notebook, open: notebook.open ?? true, updatedAt: notebook.updatedAt ?? 0, folderId: notebook.folderId ?? null })),
-    };
-  } catch { /* Start from the browser-only prototype notebook. */ }
-  return {
-    activeNotebookId: 'customer-behaviour',
-    folders: [],
-    notebooks: [
-      { id: 'customer-behaviour', name: 'Explore customer behaviour', language: 'PYTHON', cells: loadCells(), open: true, updatedAt: 3, folderId: null },
-      { id: 'revenue-check', name: 'Revenue quality checks', language: 'SQL', cells: cloneCells(starterCells).slice(1, 3), open: true, updatedAt: 2, folderId: null },
-      { id: 'retention-analysis', name: 'Retention analysis', language: 'PYTHON', cells: cloneCells(starterCells).slice(0, 2), open: true, updatedAt: 1, folderId: null },
-    ]
-  };
-}
 function activeNotebook() { return state.notebooks.notebooks.find(notebook => notebook.id === state.activeNotebookId); }
 function savedNotebookLayout() {
   try { return JSON.parse(localStorage.getItem(storageKey('notebooks'))) || {}; }
@@ -126,19 +74,17 @@ function savedNotebookLayout() {
 function resetHistory() { resetNotebookHistory(state); }
 async function switchNotebook(id) {
   const notebook = state.notebooks.notebooks.find(item => item.id === id); if (!notebook || id === state.activeNotebookId) return;
-  if (notebook.remote && !notebook.loaded) {
+  if (!notebook.loaded) {
     setSavedState('Loading notebook from DSS…');
     try { await loadDssNotebook(notebook); }
     catch (error) { setSavedState('DSS notebook load failed', true); console.warn(error); return; }
   }
-  notebook.open = true; state.activeNotebookId = id; state.notebooks.activeNotebookId = id; state.cells = notebook.cells; state.selected.clear(); state.activeCellId = null; dss.activeRuntimeId = notebook.runtimeId || 'dss_builtin'; resetHistory(); if (!notebook.remote) persistNotebooks(); renderWorkspace(); window.scrollTo({ top: 0, behavior: 'instant' });
+  notebook.open = true; state.activeNotebookId = id; state.notebooks.activeNotebookId = id; state.cells = notebook.cells; state.selected.clear(); state.activeCellId = null; dss.activeRuntimeId = notebook.runtimeId || 'dss_builtin'; resetHistory(); persistNotebooks(); renderWorkspace(); window.scrollTo({ top: 0, behavior: 'instant' });
 }
 function persistNotebooks() {
   // Native cells are authoritative in DSS. Persist only their local display
   // metadata so reloads retain folders without risking stale notebook content.
-  const notebooks = state.notebooks.notebooks.map(notebook => notebook.remote
-    ? nativeDisplayMetadata(notebook)
-    : notebook);
+  const notebooks = state.notebooks.notebooks.map(nativeDisplayMetadata);
   localStorage.setItem(storageKey('notebooks'), JSON.stringify({ ...state.notebooks, notebooks }));
 }
 function draftKey(notebook = activeNotebook()) { return storageKey(`draft-${notebook?.id || 'none'}`); }
@@ -146,8 +92,8 @@ function persistDraft(notebook = activeNotebook()) { if (notebook) saveDraft(loc
 function clearDraft(notebook = activeNotebook()) { if (notebook) removeDraft(localStorage, draftKey(notebook)); }
 function save(shouldRecordHistory = true) {
   const notebook = activeNotebook();
+  if (!notebook) return;
   notebook.cells = state.cells; notebook.updatedAt = Date.now(); state.notebooks.activeNotebookId = state.activeNotebookId;
-  if (!notebook.remote) persistNotebooks();
   persistDraft(notebook);
   if (shouldRecordHistory) {
     const snapshot = JSON.stringify(state.cells);
@@ -155,10 +101,9 @@ function save(shouldRecordHistory = true) {
       recordHistory(state);
     }
   }
-  if (notebook.remote && !dss.workspaceLoaded) {
+  if (!dss.workspaceLoaded) {
     setSavedState('Waiting for the DSS notebook to load before saving…');
-  } else if (notebook.remote) queueDssSave(notebook);
-  else setSavedState('Saved locally');
+  } else queueDssSave(notebook);
 }
 function undo() {
   if (!restoreHistory(state)) return;
@@ -210,14 +155,11 @@ function markSaveSuccessful(message = 'Saved to DSS') {
   lastSuccessfulSaveAt = Date.now(); saveFailure = null;
   setSavedState(saveStatus(message, lastSuccessfulSaveAt));
 }
-function outputText(value) {
-  return sourceText(value).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-}
 function executionState(cell) {
   const existing = cell.execution || {};
   if (existing.status) return existing;
   const hasError = cell.output?.outputs?.some(output => output.output_type === 'error') || cell.dssCell?.outputs?.some(output => output.output_type === 'error');
-  if (cell.dssCell?.execution_count || cell.meta?.startsWith('Previously run') || cell.meta?.startsWith('Ran just now')) {
+  if (cell.dssCell?.execution_count) {
     return { status: hasError ? 'failed' : 'succeeded', order: cell.dssCell?.execution_count || null, finishedAt: null, durationMs: null };
   }
   return { status: 'never', order: null, startedAt: null, finishedAt: null, durationMs: null };
@@ -347,7 +289,7 @@ function showRecoveryChoice(notebook, draft, dssCells) {
 }
 async function loadDssWorkspace() {
   if (!isDssWebappRuntime()) return;
-  dss.loading = true;
+  dss.loading = true; dss.error = false;
   try {
     const [notebookPayload, runtimePayload] = await Promise.all([
       dssRequest('notebooks'), dssRequest('python-runtimes'),
@@ -359,25 +301,26 @@ async function loadDssWorkspace() {
     const folderByNotebookId = new Map((savedLayout.notebooks || []).map(item => [item.id, item.folderId ?? null]));
     const notebooks = (notebookPayload.notebooks || []).map((item, index) => ({
       id: item.name, name: item.name, language: 'PYTHON', cells: [], open: index === 0,
-      updatedAt: 0, folderId: folderByNotebookId.get(item.name) ?? null, remote: true, loaded: false, runtimeId: runtimeIdFor(item.kernelSpec),
+      updatedAt: 0, folderId: folderByNotebookId.get(item.name) ?? null, loaded: false, runtimeId: runtimeIdFor(item.kernelSpec),
     }));
+    state.notebooks = { activeNotebookId: notebooks[0]?.id || null, folders: savedLayout.folders ?? [], notebooks };
+    state.activeNotebookId = notebooks[0]?.id || null;
     if (!notebooks.length) {
-      dss.loading = false; dss.workspaceLoaded = true;
+      state.cells = []; dss.loading = false; dss.workspaceLoaded = true;
       setSavedState('No DSS notebooks yet');
-      renderRuntimeSelector();
+      renderWorkspace();
       return;
     }
-    state.notebooks = { activeNotebookId: notebooks[0].id, folders: savedLayout.folders ?? [], notebooks };
-    state.activeNotebookId = notebooks[0].id;
     await loadDssNotebook(notebooks[0]);
     state.cells = notebooks[0].cells;
     dss.activeRuntimeId = notebooks[0].runtimeId;
     dss.loading = false; dss.workspaceLoaded = true; resetHistory(); persistNotebooks(); renderRuntimeSelector(); renderWorkspace();
     setSavedState('Loaded from DSS');
   } catch (error) {
-    dss.loading = false; dss.enabled = false; dss.workspaceLoaded = false;
+    dss.loading = false; dss.enabled = false; dss.workspaceLoaded = false; dss.error = true;
     console.warn('Better Notebooks could not load native DSS notebooks.', error);
     setSavedState('DSS notebook load failed', true);
+    renderWorkspace();
   }
 }
 function renderProjectContext() {
@@ -385,13 +328,15 @@ function renderProjectContext() {
   document.querySelector('#datasets-panel-title').textContent = projectContext.key
     ? `${projectContext.name.toUpperCase()} DATASETS`
     : 'PROJECT DATASETS';
-  document.querySelector('#notebook-subtitle').textContent = projectContext.isDss
-    ? `${projectContext.name} · Native DSS notebook view`
-    : 'Browser-local notebook workspace';
+  document.querySelector('#notebook-subtitle').textContent = projectContext.error
+    ? 'DSS project data unavailable'
+    : projectContext.isDss ? `${projectContext.name} · Native DSS notebook view` : 'Waiting for DSS project';
   const notice = document.querySelector('#runtime-notice');
-  if (notice) notice.innerHTML = projectContext.isDss
-    ? '<strong>Native DSS mode.</strong> Changes save to this project’s Jupyter notebook. Run starts or reconnects to its DSS kernel.'
-    : '<strong>Browser preview.</strong> Run outputs are illustrative until this webapp is opened inside DSS.';
+  if (notice) notice.innerHTML = projectContext.error
+    ? '<strong>Project data unavailable.</strong> Refresh datasets to retry loading DSS project details.'
+    : projectContext.isDss
+      ? '<strong>Native DSS mode.</strong> Changes save to this project’s Jupyter notebook. Run starts or reconnects to its DSS kernel.'
+      : '<strong>Connecting to DSS.</strong> Notebook and dataset controls become available after project discovery.';
 }
 async function loadProjectContext() {
   if (!isDssWebappRuntime()) return;
@@ -400,7 +345,7 @@ async function loadProjectContext() {
     if (!payload.project?.name || !Array.isArray(payload.datasets)) throw new Error('Project context response is invalid');
     projectContext.name = payload.project.name;
     projectContext.key = payload.project.key || '';
-    projectContext.isDss = true;
+    projectContext.isDss = true; projectContext.error = false;
     DATASETS = payload.datasets.map((dataset, index) => ({
       name: dataset.name,
       kind: ['blue', 'orange', 'purple'][index % 3],
@@ -417,12 +362,14 @@ async function loadProjectContext() {
     renderSqlConnectionSelector();
     renderLinkedDatasets();
   } catch (error) {
-    console.warn('Better Notebooks could not load project context; using local examples.', error);
+    DATASETS = []; projectContext.error = true; renderProjectContext(); renderDatasets();
+    console.warn('Better Notebooks could not load project context.', error);
+    setSavedState('DSS project data failed to load', true);
   }
 }
 function cellIndex(id) { return state.cells.findIndex(cell => cell.id === id); }
 function getCell(id) { return state.cells.find(cell => cell.id === id); }
-function newCell(type = 'python') { return { id: crypto.randomUUID(), type, source: type === 'markdown' ? '## New section' : type === 'sql' ? 'SELECT *\nFROM customers_enriched\nLIMIT 100' : '', meta: '', execution: { status: 'never', order: null, startedAt: null, finishedAt: null, durationMs: null } }; }
+function newCell(type = 'python') { return { id: crypto.randomUUID(), type, source: type === 'markdown' ? '## New section' : type === 'sql' ? 'SELECT 1' : '', meta: '', execution: { status: 'never', order: null, startedAt: null, finishedAt: null, durationMs: null } }; }
 
 function symbolsBefore(cellId) {
   const symbols = new Map();
@@ -517,7 +464,7 @@ const assistantFeature = createAssistantFeature({
   aiAssistant, globalAssistant, dss, state, storageKey, getDatasets: () => DATASETS,
   isDssWebappRuntime, dssRequest, dssStreamRequest, activeNotebook, getCell, cellIndex, newCell,
   escapeHTML, markdownMarkup, renderCells: () => renderCells(), renderOutline, renderLinkedDatasets,
-  renderWorkspace, setSavedState, queuePythonCheck, save, runtimeIdFor, saveDssNotebook, persistNotebooks,
+  renderWorkspace, setSavedState, queuePythonCheck, save, runtimeIdFor, saveDssNotebook,
   activeGlobalConversation, persistGlobalAssistantConversations,
 });
 const { loadAiModels, aiHelpMarkup, focusAiQuestion, askCellAi,
@@ -525,45 +472,7 @@ const { loadAiModels, aiHelpMarkup, focusAiQuestion, askCellAi,
   deleteGlobalAssistantConversation, renderGlobalAssistant, openGlobalAssistant,
   closeGlobalAssistant, sendGlobalAssistantQuestion, applyGlobalAssistantProposal,
   applyGlobalAssistantProposalChange, rejectGlobalAssistantProposalChange } = assistantFeature;
-function outputMarkup(kind, cellId = '') {
-  if (kind && typeof kind === 'object' && Array.isArray(kind.outputs)) {
-    const rendered = [];
-    let streamText = '';
-    const flushStream = () => {
-      if (!streamText) return;
-      rendered.push(`<pre class="runtime-output stream">${escapeHTML(streamText)}</pre>`);
-      streamText = '';
-    };
-    kind.outputs.forEach((output, outputIndex) => {
-      if (output.output_type === 'stream') {
-        streamText += outputText(output.text);
-        return;
-      }
-      flushStream();
-      if (output.output_type === 'error') {
-        const summary = `${output.ename || 'Error'}: ${output.evalue || ''}`;
-        const fullError = outputText([summary, ...(output.traceback || [])].join('\n'));
-        rendered.push(`<section class="error-output"><header><div class="error-summary"><strong>${escapeHTML(output.ename || 'Execution error')}</strong><span>${escapeHTML(output.evalue || '')}</span></div></header><details><summary>Show traceback</summary><div class="traceback-box"><button data-copy-error="${escapeHTML(cellId)}-${outputIndex}" title="Copy error"><i class="copy-icon" aria-hidden="true"></i> Copy error</button><pre class="runtime-output">${escapeHTML(fullError)}</pre></div></details><textarea class="error-copy-source" hidden>${escapeHTML(fullError)}</textarea></section>`);
-        return;
-      }
-      const dataframe = dataframeMarkup(output.data?.['text/html'], cellId);
-      if (dataframe) {
-        rendered.push(dataframe);
-        return;
-      }
-      const rich = renderRichMime(output.data, `${cellId}-${outputIndex}`);
-      if (rich) { rendered.push(rich); return; }
-      const text = outputText(output.data?.['text/plain']);
-      if (text) rendered.push(`<pre class="runtime-output">${escapeHTML(text)}</pre>`);
-    });
-    flushStream();
-    const content = rendered.join('');
-    return content;
-  }
-  if (kind === 'query') return `<div class="query-output success">Query completed · 5 rows returned</div>`;
-  if (kind === 'table') return `<div class="output-header"><strong>customers</strong><span>6 rows × 5 columns</span><div class="output-controls"><button>⌕ Search</button><button>⇅ Sort</button><button>▤ Explore</button></div></div><div class="data-table-wrap"><table class="data-table"><thead><tr><th></th>${TABLE.columns.map(([name, type]) => `<th>${name}<span>${type}</span></th>`).join('')}</tr></thead><tbody>${TABLE.rows.map((row, index) => `<tr><td class="row-num">${index + 1}</td>${row.map(value => `<td>${value}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
-  return '';
-}
+const { outputMarkup } = createOutputRenderer({ escapeHTML, renderRichMime });
 function updateRenderedCellOutput(cell) {
   const node = document.querySelector(`[data-id="${cell.id}"]`); if (!node) return;
   const aiContainer = node.querySelector('.cell-ai-container');
@@ -599,20 +508,6 @@ function refreshExecutionTimestamps() {
   });
   renderCellMinimap();
 }
-function dataframeMarkup(html, cellId = '') {
-  if (!html) return '';
-  const document = new DOMParser().parseFromString(outputText(html), 'text/html');
-  const sourceTable = document.querySelector('table.dataframe');
-  if (!sourceTable) return '';
-  const renderRows = selector => [...sourceTable.querySelectorAll(selector)].map(row => `<tr>${[...row.cells].map((cell, index) => {
-    const tag = cell.tagName.toLowerCase();
-    const sort = tag === 'th' && row.parentElement.tagName === 'THEAD' && index ? ` data-sort-column="${index}" title="Sort by ${escapeHTML(cell.textContent || '')}"` : '';
-    return `<${tag}${sort}>${escapeHTML(cell.textContent || '')}</${tag}>`;
-  }).join('')}</tr>`).join('');
-  const columnCount = sourceTable.querySelector('thead tr')?.cells.length ? sourceTable.querySelector('thead tr').cells.length - 1 : 0;
-  const rowCount = sourceTable.querySelectorAll('tbody tr').length;
-  return `<section class="dataframe-output"><header><strong>DataFrame</strong><span>${rowCount} rows × ${columnCount} columns</span><label class="dataframe-filter">⌕<input type="search" placeholder="Filter rows" aria-label="Filter DataFrame rows" /></label><button type="button" class="create-dataset" data-create-dataset-from-cell="${escapeHTML(cellId)}">Create dataset</button><button type="button" class="chart-dataframe">Chart</button><button type="button" class="explore-dataframe">Explore</button></header><div class="dataframe-table-wrap"><table class="rich-dataframe"><thead>${renderRows('thead tr')}</thead><tbody>${renderRows('tbody tr')}</tbody></table></div></section>`;
-}
 function markdownMarkup(source) { return renderMarkdown(source); }
 function autoHeight(textarea) { textarea.style.height = 'auto'; textarea.style.height = `${Math.max(60, textarea.scrollHeight)}px`; }
 const cellView = createCellView({
@@ -634,11 +529,31 @@ function renderOutline() {
     : '<p class="outline-empty">Add Markdown headings to build an outline.</p>';
 }
 const notebookNavigation = createNotebookNavigation({ state, dss, activeNotebook, escapeHTML,
-  renderRuntimeSelector, resetHistory, persistNotebooks, renderWorkspace, switchNotebook,
-  flushDssSave, setSavedState, dssRequest, cellsFromDss, runtimeIdFor, cloneCells, saveCoordinator });
-const { renderNotebookNavigation, closeNotebook, renameActiveNotebook, renameNotebookInTree,
-  renameFolderInTree, copyActiveNotebook, deleteActiveNotebook, addFolder } = notebookNavigation;
-function renderWorkspace() { renderProjectContext(); renderNotebookNavigation(); renderSqlConnectionSelector(); renderDatasets(); renderLinkedDatasets(); renderCells(); }
+  renderRuntimeSelector, resetHistory, persistNotebooks, renderWorkspace, switchNotebook, focusCell,
+  flushDssSave, setSavedState, dssRequest, cellsFromDss, runtimeIdFor, saveCoordinator });
+const { renderNotebookNavigation } = notebookNavigation;
+notebookNavigation.bindEvents();
+function renderWorkspace() {
+  renderProjectContext(); renderSqlConnectionSelector(); renderDatasets();
+  const hasNotebook = Boolean(activeNotebook());
+  for (const selector of ['#rename-notebook-button', '#copy-notebook-button', '#delete-notebook-button', '#new-folder-button', '#global-ai-button', '#notebook-download', '#notebook-actions', '#restart-kernel-button', '#executor-selector']) {
+    document.querySelector(selector).disabled = !hasNotebook;
+  }
+  if (!activeNotebook()) {
+    document.querySelector('#notebook-tree').innerHTML = '';
+    document.querySelector('#recent-notebook-list').innerHTML = '';
+    document.querySelector('#notebook-tabs').innerHTML = '';
+    document.querySelector('#notebook-title').textContent = dss.workspaceLoaded ? 'No notebooks yet' : dss.error ? 'Could not load notebooks' : 'Loading notebooks…';
+    document.querySelector('#crumb-notebook-name').textContent = '';
+    cellsEl.innerHTML = dss.workspaceLoaded ? '<p class="empty-notebook">Create a notebook to get started.</p>' : dss.error ? '<p class="empty-notebook">DSS notebooks could not be loaded. Reload the webapp to retry.</p>' : '';
+    document.querySelector('#linked-datasets').innerHTML = '';
+    document.querySelector('#new-notebook-button').disabled = !dss.enabled || !dss.workspaceLoaded;
+    renderExecutionControls();
+    return;
+  }
+  document.querySelector('#new-notebook-button').disabled = false;
+  renderNotebookNavigation(); renderLinkedDatasets(); renderCells(); renderExecutionControls();
+}
 window.setInterval(refreshExecutionTimestamps, 5000);
 function updateCell(id, patch) { state.cells = NotebookCommands.updateCell(state.cells, id, patch); const cell = getCell(id); if (!cell) return; save(); queuePythonCheck(cell); renderOutline(); renderLinkedDatasets(); }
 function insertAfter(id, cell = newCell()) { state.cells = NotebookCommands.insertCells(state.cells, cellIndex(id) + 1, [cell]); save(); renderCells(); focusCell(cell.id); }
@@ -654,12 +569,11 @@ function focusCell(id, preventScroll = false) {
 function setActiveCell(id) { state.activeCellId = id; document.querySelectorAll('.cell.active').forEach(cell => cell.classList.remove('active')); document.querySelector(`[data-id="${id}"]`)?.classList.add('active'); }
 async function runCell(id) {
   const cell = getCell(id); if (!cell) return;
-  if (dss.loading || (activeNotebook().remote && !dss.workspaceLoaded)) { setSavedState('Waiting for the native DSS notebook to finish loading…'); return false; }
+  if (dss.loading || !dss.workspaceLoaded) { setSavedState('Waiting for the native DSS notebook to finish loading…'); return false; }
   state.activeCellId = id;
   const startedAt = Date.now(); const started = performance.now();
   const order = nextExecutionOrder();
   if (cell.type === 'markdown') { cell.markdownEditing = false; setExecution(cell, { status: 'succeeded', order, startedAt, finishedAt: Date.now(), durationMs: 0 }); cell.meta = ''; save(); renderCells(); return true; }
-  if (!activeNotebook().remote) { const durationMs = cell.type === 'sql' ? 180 : 240; cell.output = cell.type === 'sql' ? 'query' : 'table'; setExecution(cell, { status: 'succeeded', order, startedAt, finishedAt: Date.now(), durationMs }); cell.meta = ''; save(); renderCells(); return true; }
   setExecution(cell, { status: 'running', order, startedAt, finishedAt: null, durationMs: null }); cell.meta = ''; cell.running = true; renderCells();
   try {
     const source = cell.type === 'sql' ? sqlExecutionSource(cell.source) : cell.source;
@@ -686,9 +600,9 @@ async function runAndAdvance(id) {
   const newCodeCell = newCell('python'); newCodeCell.source = ''; state.cells.push(newCodeCell); state.activeCellId = newCodeCell.id; save(); renderCells(); focusCell(newCodeCell.id, true);
 }
 function selectCell(id, selected) { selected ? state.selected.add(id) : state.selected.delete(id); renderCells(); }
-function duplicateSelected() { const selection = state.cells.filter(cell => state.selected.has(cell.id)); if (!selection.length) return; const last = Math.max(...selection.map(cell => cellIndex(cell.id))); const copies = selection.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); state.cells = NotebookCommands.insertCells(state.cells, last + 1, copies); state.selected = new Set(copies.map(cell => cell.id)); save(); renderCells(); }
-function copySelected(remove = false) { const selected = state.cells.filter(cell => state.selected.has(cell.id)); if (!selected.length) return; state.clipboard = selected.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); if (remove) { state.cells = NotebookCommands.deleteCells(state.cells, state.selected); state.selected.clear(); } save(); renderCells(); }
-function pasteCells(afterId) { if (!state.clipboard.length) return; const cells = state.clipboard.map(cell => ({ ...cell, id: crypto.randomUUID(), meta: '' })); const index = afterId ? cellIndex(afterId) + 1 : state.cells.length; state.cells = NotebookCommands.insertCells(state.cells, index, cells); state.selected = new Set(cells.map(cell => cell.id)); save(); renderCells(); }
+function duplicateSelected() { const selection = state.cells.filter(cell => state.selected.has(cell.id)); if (!selection.length) return; const last = Math.max(...selection.map(cell => cellIndex(cell.id))); const copies = NotebookCommands.cloneCells(selection); state.cells = NotebookCommands.insertCells(state.cells, last + 1, copies); state.selected = new Set(copies.map(cell => cell.id)); save(); renderCells(); }
+function copySelected(remove = false) { const selected = state.cells.filter(cell => state.selected.has(cell.id)); if (!selected.length) return; state.clipboard = NotebookCommands.cloneCells(selected); if (remove) { state.cells = NotebookCommands.deleteCells(state.cells, state.selected); state.selected.clear(); } save(); renderCells(); }
+function pasteCells(afterId) { if (!state.clipboard.length) return; const cells = NotebookCommands.cloneCells(state.clipboard); const index = afterId ? cellIndex(afterId) + 1 : state.cells.length; state.cells = NotebookCommands.insertCells(state.cells, index, cells); state.selected = new Set(cells.map(cell => cell.id)); save(); renderCells(); }
 function deleteSelected() { if (!state.selected.size) return; state.cells = NotebookCommands.deleteCells(state.cells, state.selected); state.selected.clear(); save(); renderCells(); }
 function moveCellsToIndex(dragIds, insertionIndex) {
   state.cells = NotebookCommands.moveCells(state.cells, dragIds, insertionIndex);
@@ -805,7 +719,7 @@ dragController.bindEvents();
 const clearPointerDrag = () => dragController.clear();
 
 function renderExecutionControls() {
-  document.querySelector('#run-all').disabled = execution.runningAll;
+  document.querySelector('#run-all').disabled = execution.runningAll || !activeNotebook();
   document.querySelector('#run-all').innerHTML = execution.runningAll ? '<span>◌</span> Running all' : '<span>▶</span> Run all';
   document.querySelector('#stop-run-all').classList.toggle('hidden', !execution.runningAll);
 }
@@ -858,7 +772,7 @@ document.addEventListener('click', event => {
 document.querySelector('#dataset-search').addEventListener('input', event => renderDatasets(event.target.value));
 document.querySelector('#refresh-datasets')?.addEventListener('click', loadProjectContext);
 document.querySelector('#retry-save')?.addEventListener('click', async () => {
-  if (!activeNotebook()?.remote) return;
+  if (!activeNotebook()) return;
   try { await flushDssSave(activeNotebook()); }
   catch (error) { saveFailure = error; setSavedState('Save failed — retry', true); }
 });
@@ -867,12 +781,7 @@ document.querySelector('#executor-selector').addEventListener('change', async ev
   const notebook = activeNotebook();
   const previousRuntime = notebook?.runtimeId || dss.activeRuntimeId;
   if (requestedRuntime === previousRuntime) return;
-  if (!dss.enabled || !notebook?.remote) {
-    dss.activeRuntimeId = requestedRuntime;
-    if (notebook) notebook.runtimeId = requestedRuntime;
-    setSavedState('Runtime selected for the next DSS notebook');
-    return;
-  }
+  if (!dss.enabled || !notebook) return;
   const requestedLabel = dss.runtimes.find(runtime => runtime.id === requestedRuntime)?.label || requestedRuntime;
   if (!window.confirm(`Switch to ${requestedLabel}? This restarts the Python kernel and clears all variables and in-memory outputs.`)) {
     event.target.value = previousRuntime;
@@ -906,91 +815,7 @@ document.querySelector('#dataset-inspector')?.addEventListener('click', event =>
   const python = event.target.closest('[data-insert-dataset]'); if (python) { const dataset = DATASETS.find(item => item.name === python.dataset.insertDataset); if (dataset) insertDatasetCell(dataset); return; }
   const sql = event.target.closest('[data-insert-dataset-sql]'); if (sql) { const dataset = DATASETS.find(item => item.name === sql.dataset.insertDatasetSql); if (dataset) insertDatasetCell(dataset, 'sql'); }
 });
-document.querySelector('#new-notebook-button').addEventListener('click', async () => {
-  if (dss.enabled) {
-    const name = `Untitled notebook ${state.notebooks.notebooks.length + 1}`;
-    setSavedState('Creating notebook in DSS…');
-    try {
-      const payload = await dssRequest('notebooks', { method: 'POST', body: JSON.stringify({ name, runtimeId: dss.activeRuntimeId }) });
-      const notebook = {
-        id: name, name, language: 'PYTHON', cells: cellsFromDss(payload.notebook), open: true,
-        updatedAt: Date.now(), folderId: null, remote: true, loaded: true, dssContent: payload.notebook,
-        runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec),
-      };
-      state.notebooks.notebooks.push(notebook); state.activeNotebookId = notebook.id; state.cells = notebook.cells;
-      state.selected.clear(); state.activeCellId = notebook.cells[0]?.id || null; resetHistory(); renderWorkspace();
-      setSavedState('Created in DSS'); if (notebook.cells[0]) focusCell(notebook.cells[0].id);
-    } catch (error) { setSavedState(`Create failed: ${error.message}`, true); console.warn(error); }
-    return;
-  }
-  const number = state.notebooks.notebooks.length + 1; const notebook = { id: crypto.randomUUID(), name: `Untitled notebook ${number}`, language: 'PYTHON', cells: [newCell('python')], open: true, updatedAt: Date.now(), folderId: null }; notebook.cells[0].source = ''; state.notebooks.notebooks.push(notebook); state.activeNotebookId = notebook.id; state.cells = notebook.cells; state.selected.clear(); state.activeCellId = notebook.cells[0].id; resetHistory(); persistNotebooks(); renderWorkspace(); focusCell(notebook.cells[0].id);
-});
-document.querySelector('#notebook-tree').addEventListener('click', event => { const item = event.target.closest('[data-notebook-id]'); if (item) switchNotebook(item.dataset.notebookId); });
-document.querySelector('#notebook-tree').addEventListener('dblclick', event => { const row = event.target.closest('[data-drag-notebook-id]'); const folder = event.target.closest('[data-folder-id]'); if (row) renameNotebookInTree(row.dataset.dragNotebookId); else if (folder) renameFolderInTree(folder.dataset.folderId); });
-document.querySelector('#notebook-tree').addEventListener('dragstart', event => { const row = event.target.closest('[data-drag-notebook-id]'); if (!row) return; event.dataTransfer.setData('text/plain', row.dataset.dragNotebookId); event.dataTransfer.effectAllowed = 'move'; row.classList.add('dragging'); });
-document.querySelector('#notebook-tree').addEventListener('dragend', () => document.querySelectorAll('.folder-label.drop-target, .project-notebook-row.dragging').forEach(node => node.classList.remove('drop-target', 'dragging')));
-document.querySelector('#notebook-tree').addEventListener('dragover', event => { const folder = event.target.closest('[data-folder-id]'); if (!folder) return; event.preventDefault(); event.dataTransfer.dropEffect = 'move'; document.querySelectorAll('.folder-label.drop-target').forEach(node => node.classList.remove('drop-target')); folder.classList.add('drop-target'); });
-document.querySelector('#notebook-tree').addEventListener('dragleave', event => event.target.closest('[data-folder-id]')?.classList.remove('drop-target'));
-document.querySelector('#notebook-tree').addEventListener('drop', event => { const folder = event.target.closest('[data-folder-id]'); if (!folder) return; event.preventDefault(); const notebook = state.notebooks.notebooks.find(item => item.id === event.dataTransfer.getData('text/plain')); if (!notebook) return; notebook.folderId = folder.dataset.folderId === 'root' ? null : folder.dataset.folderId; notebook.updatedAt = Date.now(); persistNotebooks(); renderNotebookNavigation(); });
-document.querySelector('#recent-notebook-list').addEventListener('click', event => { const item = event.target.closest('[data-notebook-id]'); if (item) switchNotebook(item.dataset.notebookId); });
-document.querySelector('#notebook-tabs').addEventListener('click', event => { const close = event.target.closest('.close-tab'); if (close) { closeNotebook(close.closest('[data-notebook-id]').dataset.notebookId); return; } const item = event.target.closest('[data-notebook-id]'); if (item) switchNotebook(item.dataset.notebookId); });
-document.querySelector('#notebooks-section-toggle').addEventListener('click', () => document.querySelector('.explorer-section').classList.toggle('collapsed'));
-document.querySelector('#recents-section-toggle').addEventListener('click', () => document.querySelector('.recents-section').classList.toggle('collapsed'));
-document.querySelector('#rename-notebook-button').addEventListener('click', renameActiveNotebook);
-document.querySelector('#notebook-title').addEventListener('dblclick', renameActiveNotebook);
-document.querySelector('#copy-notebook-button').addEventListener('click', copyActiveNotebook);
-document.querySelector('#delete-notebook-button').addEventListener('click', deleteActiveNotebook);
-document.querySelector('#new-folder-button').addEventListener('click', addFolder);
-document.querySelector('#explorer-view-button').addEventListener('click', () => { document.querySelector('.sidebar').classList.remove('outline-view'); document.querySelector('.sidebar').classList.add('explorer-view'); document.querySelector('#explorer-view-button').classList.add('active'); document.querySelector('#outline-view-button').classList.remove('active'); });
-document.querySelector('#outline-view-button').addEventListener('click', () => { document.querySelector('.sidebar').classList.remove('explorer-view'); document.querySelector('.sidebar').classList.add('outline-view'); document.querySelector('#outline-view-button').classList.add('active'); document.querySelector('#explorer-view-button').classList.remove('active'); });
-document.querySelector('#sidebar-collapse-button').addEventListener('click', () => { document.querySelector('.sidebar').classList.toggle('collapsed'); document.querySelector('.app-shell').classList.toggle('sidebar-collapsed'); });
-document.querySelector('#data-panel-toggle')?.addEventListener('click', event => {
-  const shell = document.querySelector('.app-shell'); const collapsed = shell.classList.toggle('data-panel-collapsed');
-  event.currentTarget.setAttribute('aria-pressed', String(collapsed));
-  event.currentTarget.setAttribute('aria-label', collapsed ? 'Show project datasets' : 'Hide project datasets');
-  event.currentTarget.title = collapsed ? 'Show project datasets' : 'Hide project datasets';
-  event.currentTarget.textContent = collapsed ? '▰' : '▱';
-});
-function initialisePanelResizers() {
-  const shell = document.querySelector('.app-shell');
-  const saved = (() => { try { return JSON.parse(localStorage.getItem(storageKey('panel-widths'))) || {}; } catch { return {}; } })();
-  const apply = (side, width) => {
-    const clamped = Math.round(Math.max(side === 'left' ? 180 : 220, Math.min(side === 'left' ? 420 : 440, width)));
-    shell.style.setProperty(side === 'left' ? '--left-panel-width' : '--right-panel-width', `${clamped}px`);
-    saved[side] = clamped;
-    localStorage.setItem(storageKey('panel-widths'), JSON.stringify(saved));
-  };
-  if (Number.isFinite(saved.left)) apply('left', saved.left);
-  if (Number.isFinite(saved.right)) apply('right', saved.right);
-  document.querySelectorAll('[data-panel-resizer]').forEach(handle => {
-    handle.addEventListener('pointerdown', event => {
-      if (window.matchMedia('(max-width: 1050px)').matches) return;
-      const side = handle.dataset.panelResizer;
-      const startX = event.clientX;
-      const startWidth = parseFloat(getComputedStyle(shell).getPropertyValue(side === 'left' ? '--left-panel-width' : '--right-panel-width'));
-      handle.setPointerCapture(event.pointerId);
-      document.body.classList.add('resizing-panels');
-      const move = pointer => apply(side, startWidth + (side === 'left' ? pointer.clientX - startX : startX - pointer.clientX));
-      const stop = pointer => {
-        handle.releasePointerCapture?.(pointer.pointerId);
-        document.body.classList.remove('resizing-panels');
-        handle.removeEventListener('pointermove', move);
-        handle.removeEventListener('pointerup', stop);
-        handle.removeEventListener('pointercancel', stop);
-      };
-      handle.addEventListener('pointermove', move);
-      handle.addEventListener('pointerup', stop);
-      handle.addEventListener('pointercancel', stop);
-    });
-  });
-}
-initialisePanelResizers();
-const folderModal = document.querySelector('#folder-modal');
-const closeFolderModal = () => { folderModal.classList.add('hidden'); document.querySelector('#folder-form').reset(); };
-document.querySelector('#close-folder-modal').addEventListener('click', closeFolderModal);
-document.querySelector('#cancel-folder').addEventListener('click', closeFolderModal);
-folderModal.addEventListener('click', event => { if (event.target === folderModal) closeFolderModal(); });
-document.querySelector('#folder-form').addEventListener('submit', event => { event.preventDefault(); const name = document.querySelector('#folder-name-input').value.trim(); if (!name) return; state.notebooks.folders.push({ id: crypto.randomUUID(), name }); persistNotebooks(); renderNotebookNavigation(); closeFolderModal(); });
+bindPanelLayout({ storageKey });
 document.querySelector('#outline-toggle').addEventListener('click', () => document.querySelector('.sidebar').classList.toggle('outline-collapsed'));
 document.querySelector('#outline-list').addEventListener('click', event => {
   const collapsed = event.target.closest('[data-collapse-heading]');
@@ -1075,25 +900,18 @@ document.addEventListener('keydown', async event => {
 });
 
 async function startDssIntegration() {
-  if (window.location.pathname.endsWith('/standalone.html')) {
-    dss.loading = false;
-    setSavedState('Saved locally');
-    return;
-  }
   dss.loading = true;
   setSavedState('Connecting to DSS project…');
   const deadline = Date.now() + 5000;
   while (!isDssWebappRuntime() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
   if (!isDssWebappRuntime()) {
-    dss.loading = false;
+    dss.loading = false; dss.error = true;
     setSavedState('DSS bridge unavailable — native project data was not loaded', true);
+    renderWorkspace();
     return;
   }
   await Promise.all([loadProjectContext(), loadDssWorkspace(), loadAiModels()]);
 }
-state.activeNotebookId = state.notebooks.activeNotebookId || state.notebooks.notebooks[0].id;
-state.cells = activeNotebook().cells;
 // Start native discovery before constructing editors. A third-party editor
-// rendering failure must never leave the page looking like browser preview
-// while silently preventing the DSS project handshake.
+// rendering failure must not prevent the DSS project handshake.
 resetHistory(); startDssIntegration(); renderWorkspace(); renderExecutionControls();

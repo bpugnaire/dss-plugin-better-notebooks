@@ -22,6 +22,7 @@ export function moveCells(cells, ids, insertionIndex) {
   return insertCells(remaining, before, moving);
 }
 
+/** Duplicated native cells start with independent IDs and no stale outputs. */
 export function cloneCells(cells, newId = () => crypto.randomUUID()) {
   return cells.map(cell => ({ ...structuredClone(cell), id: newId(), meta: '', execution: { status: 'never', order: null, startedAt: null, finishedAt: null, durationMs: null }, output: '', dssCell: cell.dssCell ? { ...structuredClone(cell.dssCell), outputs: [], execution_count: null } : undefined }));
 }

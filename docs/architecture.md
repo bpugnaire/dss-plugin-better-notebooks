@@ -3,11 +3,10 @@
 ## What this component is today
 
 `webapps/better-notebooks` is a standard Dataiku HTML/JavaScript webapp component.
-It is intentionally self-contained: the same browser-first UI can be evaluated
-locally before it is installed in DSS. In browser preview the app uses
-`localStorage` for the prototype notebooks. Inside DSS, the project notebook
-list and notebook contents come from the native Jupyter notebook APIs; only
-open-tab state and display-only folders remain browser-local.
+It runs inside DSS. The project notebook list and notebook contents come from
+the native Jupyter notebook APIs. Browser storage holds only UI layout,
+recovery drafts, and assistant preferences and conversation state. An empty or
+failed DSS response never falls back to example notebooks or outputs.
 
 The component is an instantiable project webapp, rather than an override of the
 native DSS notebook editor. It reads and writes the same native Jupyter notebook
@@ -47,10 +46,10 @@ without becoming coupled to the whole webapp:
   and AI proposals stable across DSS reloads.
 - `adapters/` owns browser transport and persistence mechanics. The save
   coordinator debounces each notebook independently and serializes writes.
-- `features/` contains the cell renderer, kernel session service, and AI
-  proposal validation, assistant workflow, dataset panel, dataframe explorer,
-  notebook navigation, and cell drag controller. Features receive callbacks
-  rather than access to global DSS state.
+- `features/` contains the cell renderer, Jupyter output renderer, kernel
+  session service, AI proposal validation and assistant workflow, dataset
+  panel, dataframe explorer, notebook navigation, and cell drag controller.
+  Features receive callbacks rather than access to global DSS state.
 - `backend_services.py` owns native DSS notebook operations; Flask routes only
   parse requests and map service results to responses.
 

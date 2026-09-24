@@ -5,7 +5,7 @@ import { validatedLineEdits, applyLineEdits, minimalReplacementEdit, sanitizeNot
 export function createAssistantFeature({ aiAssistant, globalAssistant, dss, state, storageKey, getDatasets,
   isDssWebappRuntime, dssRequest, dssStreamRequest, activeNotebook, getCell, cellIndex, newCell,
   escapeHTML, markdownMarkup, renderCells, renderOutline, renderLinkedDatasets, renderWorkspace,
-  setSavedState, queuePythonCheck, save, runtimeIdFor, saveDssNotebook, persistNotebooks,
+  setSavedState, queuePythonCheck, save, runtimeIdFor, saveDssNotebook,
   activeGlobalConversation, persistGlobalAssistantConversations }) {
 function renderAiModelSelector() {
   const selector = document.querySelector('#ai-model-selector'); if (!selector) return;
@@ -117,7 +117,7 @@ function proposalLineCounts(proposal) {
 }
 function proposalDiffMarkup(proposal) {
   const counts = proposalLineCounts(proposal); const notebook = activeNotebook();
-  const extension = notebook?.remote ? 'ipynb' : 'py';
+  const extension = 'ipynb';
   const actions = proposal.changes.length
     ? '<footer><button class="button ghost" data-global-ai-reject>Reject all</button><button class="button primary" data-global-ai-accept>Accept all</button></footer>'
     : '<p class="proposal-empty">No changes are staged. Ask for a specific edit to create a reviewable diff.</p>';
@@ -219,13 +219,10 @@ async function applyGlobalAssistantProposalChange(changeId) {
   if (change.op === 'insert_after') { const index = cellIndex(change.cellId); if (index >= 0) { state.cells.splice(index + 1, 0, { ...newCell(change.cell.type), source: change.cell.source }); save(); } }
   if (change.op === 'delete_cell' && state.cells.length > 1) { state.cells = state.cells.filter(cell => cell.id !== change.cellId); save(); }
   if (change.op === 'create_notebook') {
-    if (dss.enabled) {
+    if (!dss.enabled) throw new Error('DSS is unavailable; the notebook was not created.');
       const payload = await dssRequest('notebooks', { method: 'POST', body: JSON.stringify({ name: change.name, runtimeId: dss.activeRuntimeId }) });
-      const notebook = { id: change.name, name: change.name, language: 'PYTHON', cells: change.cells.map(cell => ({ ...newCell(cell.type), source: cell.source })), open: true, updatedAt: Date.now(), folderId: null, remote: true, loaded: true, dssContent: payload.notebook, runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec) };
+      const notebook = { id: change.name, name: change.name, language: 'PYTHON', cells: change.cells.map(cell => ({ ...newCell(cell.type), source: cell.source })), open: true, updatedAt: Date.now(), folderId: null, loaded: true, dssContent: payload.notebook, runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec) };
       state.notebooks.notebooks.push(notebook); await saveDssNotebook(notebook);
-    } else {
-      state.notebooks.notebooks.push({ id: crypto.randomUUID(), name: change.name, language: 'PYTHON', cells: change.cells.map(cell => ({ ...newCell(cell.type), source: cell.source })), open: true, updatedAt: Date.now(), folderId: null }); persistNotebooks();
-    }
   }
   proposal.changes = proposal.changes.filter(item => item.id !== changeId);
   if (!proposal.changes.length) { conversation.proposal = null; conversation.messages.push({ role: 'assistant', content: 'All staged notebook changes were applied.' }); }

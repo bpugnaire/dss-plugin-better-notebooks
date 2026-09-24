@@ -16,7 +16,10 @@ const second = { id: 'b', source: 'two' };
 assert.deepEqual(updateCell([first], 'a', { source: 'edited' })[0].source, 'edited');
 assert.deepEqual(insertCells([first], 1, [second]).map(cell => cell.id), ['a', 'b']);
 assert.deepEqual(moveCells([first, second], ['b'], 0).map(cell => cell.id), ['b', 'a']);
-assert.notEqual(cloneCells([first], () => 'new-id')[0].id, first.id);
+const duplicate = cloneCells(cells, () => 'new-id')[0];
+assert.equal(duplicate.id, 'new-id');
+assert.equal(duplicate.dssCell.execution_count, null);
+assert.deepEqual(duplicate.dssCell.outputs, []);
 
 const writes = [];
 const coordinator = createSaveCoordinator({ write: async notebook => { writes.push(notebook.version); }, delay: 1 });

@@ -23,18 +23,7 @@ center, while providing a faster, cleaner development experience.
 
 - `webapps/better-notebooks/` — the Dataiku Standard HTML/JavaScript webapp
   component (`webapp.json`, `body.html`, `style.css`, `app.js`).
-- `index.html`, `styles.css`, `app.js` — standalone local preview of the same
-  prototype behavior. Serve this repository locally for UI development.
 - `docs/architecture.md` — integration boundary and implementation sequence.
-
-## Run the browser preview
-
-```bash
-python3 -m http.server 4173
-```
-
-Then open `http://127.0.0.1:4173`. No build process or Dataiku instance is
-needed for the current UI workflow.
 
 ## Rebuild the packaged editor
 
@@ -56,7 +45,7 @@ pnpm run build:webapp
 2. Reload the plugin in DSS.
 3. Create a **Better Notebooks** webapp from the plugin in a project.
 4. Open its settings and keep the default browser storage namespace, or set a
-   unique one for an isolated prototype workspace.
+   unique one to isolate drafts and UI preferences.
 
 Inside DSS, Better Notebooks reads the native Jupyter notebooks available in
 the project. Edits to cells, Markdown, cell ordering, and the selected Python
