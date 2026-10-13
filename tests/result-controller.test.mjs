@@ -98,3 +98,30 @@ test('loading a remote/recovery cell replaces stale local explorer settings even
   ui.bind(notebook, replacement, 0, descriptor());
   assert.equal([...ui.models.values()][0].settings.tab, 'table');
 });
+
+test('chart controls reflect histogram semantics without discarding saved axes', () => {
+  const { ui, model, notebook } = make(async () => ({ ok: true }));
+  model.settings.chart.kind = 'histogram';
+  model.settings.chart.y = 'c0';
+  assert.match(ui.chartMarkup(model), /data-chart-field="y" disabled/);
+  assert.match(ui.chartMarkup(model), /data-chart-field="series" disabled/);
+  assert.match(ui.chartMarkup(model), /data-chart-field="aggregate" disabled/);
+  ui.change({ target: { closest: () => ({ dataset: { resultKey: model.key } }), hasAttribute: () => false, dataset: { chartField: 'kind' }, value: 'bar' } });
+  assert.doesNotMatch(ui.chartMarkup(model), /data-chart-field="(?:y|series|aggregate)" disabled/);
+  assert.equal(model.settings.chart.y, 'c0');
+  assert.equal(notebook.cells[0].dssCell.metadata.betterNotebooks.resultExplorer.results[0].chart.kind, 'bar');
+});
+
+test('new chart and profile labels escape user data and keep historical actions disabled', () => {
+  const { ui, model } = make(async () => ({ ok: true }));
+  model.table.columns[0].label = '<img src=x onerror=alert(1)>';
+  model.settings.chart.title = '"><script>alert(1)</script>';
+  model.live = false;
+  model.settings.profileResult = { rows: 200, columns: [{ id: 'c0', missing: 2, missingPercent: 1, cardinality: 198, supported: true, statistics: { min: 0 }, distribution: { counts: [1], values: ['<script>'] } }] };
+  for (const markup of [ui.tableMarkup(model), ui.chartMarkup(model), ui.profileMarkup(model)]) {
+    assert.doesNotMatch(markup, /<img|<script>/);
+  }
+  assert.match(ui.chartMarkup(model), /data-result-action="apply-chart" disabled/);
+  assert.match(ui.profileMarkup(model), /data-result-action="refresh-profile" disabled/);
+  assert.match(ui.profileMarkup(model), /&lt;img/);
+});
