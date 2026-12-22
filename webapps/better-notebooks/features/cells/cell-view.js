@@ -73,7 +73,7 @@ function renderCells() {
     });
     if (!markdownSections.hidden.has(data.id)) {
       editorApi.mount({
-        id: data.id, parent: editorHost, source: data.source, type: data.type, datasets: getDatasets(), symbols: () => symbolsBefore(data.id), connections: getConnections(),
+        id: data.id, sourceContext: () => state.cells.slice(0,index).filter(cell => cell.type === 'python').map(cell => cell.source), parent: editorHost, source: data.source, type: data.type, datasets: getDatasets(), symbols: () => symbolsBefore(data.id), connections: getConnections(),
         onChange: source => updateCell(data.id, { source }), onRun: () => runCell(data.id), onRunAndAdvance: () => runAndAdvance(data.id), onInspect: ({ code, pos }) => inspectInDssKernel(getActiveNotebook(), code, pos), onComplete: ({ code, pos }) => completeInDssKernel(getActiveNotebook(), code, pos),
         onColumns: name => columnCompletions(getActiveNotebook(),name),
         onNavigate: data.type === 'python' ? mode => navigateSymbol(data.id,mode) : null,

@@ -1,3 +1,4 @@
+import { safeStorage } from './modules/browser-storage.js';
 import { createHandoff } from './features/notebooks/handoff.js';
 import { historyFor } from './domain/reproducibility.js';
 import { createCheckpoints } from './features/execution/checkpoints.js';
@@ -26,7 +27,7 @@ import { cellsFromDocument, documentFromNotebook } from './domain/notebook-docum
 import * as NotebookCommands from './domain/notebook-commands.js';
 import { createDssClient } from './adapters/dss-client.js';
 import { createJupyterClient } from './adapters/jupyter-client.js';
-import { createSaveCoordinator } from './adapters/save-coordinator.js';
+import { SaveCoordinator } from './modules/save-coordinator.js';
 import { createCellView } from './features/cells/cell-view.js';
 import { createDragController } from './features/cells/drag-controller.js';
 import { minimalReplacementEdit } from './features/ai/proposals.js';
@@ -36,6 +37,9 @@ const webappConfig = typeof dataiku !== 'undefined' && typeof dataiku.getWebAppC
   ? dataiku.getWebAppConfig() : {};
 const storageNamespace = String(webappConfig.storage_namespace || 'better-notebooks').replace(/[^a-z0-9_-]/gi, '-');
 const tabId = crypto.randomUUID();
+const storage = safeStorage(() => window.localStorage, () => {
+  document.querySelector('#storage-warning')?.classList.remove('hidden');
+});
 let storageScope = tabId;
 const storageKey = suffix => JSON.stringify([storageNamespace, storageScope, suffix]);
 
@@ -55,7 +59,7 @@ const cellsEl = document.querySelector('#cells');
 
 function loadGlobalAssistantConversations() {
   try {
-    const saved = JSON.parse(localStorage.getItem(storageKey('global-ai-conversations')));
+    const saved = JSON.parse(storage.getItem(storageKey('global-ai-conversations')));
     if (Array.isArray(saved?.conversations) && saved.conversations.length) {
       // Proposals from the earlier JSON-in-chat protocol do not contain stable
       // per-change ids or source snapshots. Drop only those stale staged edits;
@@ -73,14 +77,14 @@ function loadGlobalAssistantConversations() {
   return { conversations: [first], activeConversationId: first.id };
 }
 function persistGlobalAssistantConversations() {
-  localStorage.setItem(storageKey('global-ai-conversations'), JSON.stringify({ conversations: globalAssistant.conversations, activeConversationId: globalAssistant.activeConversationId }));
+  storage.setItem(storageKey('global-ai-conversations'), JSON.stringify({ conversations: globalAssistant.conversations, activeConversationId: globalAssistant.activeConversationId }));
 }
 
 function activeGlobalConversation() { return globalAssistant.conversations.find(conversation => conversation.id === globalAssistant.activeConversationId) || globalAssistant.conversations[0]; }
 
 function activeNotebook() { return state.notebooks.notebooks.find(notebook => notebook.id === state.activeNotebookId); }
 function savedNotebookLayout() {
-  try { return JSON.parse(localStorage.getItem(storageKey('notebooks'))) || {}; }
+  try { return JSON.parse(storage.getItem(storageKey('notebooks'))) || {}; }
   catch { return {}; }
 }
 function resetHistory() { resetNotebookHistory(state); }
@@ -95,7 +99,7 @@ async function switchNotebook(id) {
     try { await loadDssNotebook(notebook); }
     catch (error) { setSavedState('DSS notebook load failed', true); console.warn(error); return; }
   }
-  notebook.open = true; state.activeNotebookId = id; state.notebooks.activeNotebookId = id; state.cells = notebook.cells; state.selected.clear(); state.activeCellId = null; dss.activeRuntimeId = notebook.runtimeId || 'dss_builtin'; resetHistory(); persistNotebooks(); renderWorkspace(); setSavedState('Loaded from DSS'); window.scrollTo({ top: 0, behavior: 'instant' });
+  notebook.open = true; state.activeNotebookId = id; state.notebooks.activeNotebookId = id; state.cells = notebook.cells; state.selected.clear(); state.activeCellId = null; dss.activeRuntimeId = notebook.runtimeId || 'dss_builtin'; resetHistory(); persistNotebooks(); renderWorkspace(); setSavedState('Loaded from DSS'); if (notebook.saveError?.status === 409) showSaveConflict(notebook).catch(console.warn); window.scrollTo({ top: 0, behavior: 'instant' });
 }
 /** Store display preferences when storage is available.
  * @returns {void} Updates editor state.
@@ -104,20 +108,20 @@ function persistNotebooks() {
   // Native cells are authoritative in DSS. Persist only their local display
   // metadata so reloads retain folders without risking stale notebook content.
   const notebooks = state.notebooks.notebooks.map(nativeDisplayMetadata);
-  try { localStorage.setItem(storageKey('notebooks'), JSON.stringify({ ...state.notebooks, notebooks })); } catch {}
+  try { storage.setItem(storageKey('notebooks'), JSON.stringify({ ...state.notebooks, notebooks })); } catch {}
 }
 function draftKey(notebook = activeNotebook()) { return storageKey(`draft-${notebook?.id || 'none'}`); }
 /** Snapshot recoverable source.
  * @param {object} notebook Draft owner.
  * @returns {void} Updates editor state.
  */
-function persistDraft(notebook = activeNotebook()) { if (notebook) saveDraft(localStorage, draftKey(notebook), notebook.cells, tabId); }
+function persistDraft(notebook = activeNotebook()) { if (notebook) saveDraft(storage, draftKey(notebook), notebook.cells, tabId); }
 /** Remove a matching draft.
  * @param {object} notebook Draft target.
  * @param {string} owner Originating tab.
  * @returns {void} Updates editor state.
  */
-function clearDraft(notebook = activeNotebook(), owner = tabId) { try { if (notebook) removeDraft(localStorage, draftKey(notebook), owner); } catch {} }
+function clearDraft(notebook = activeNotebook(), owner = tabId) { try { if (notebook) removeDraft(storage, draftKey(notebook), owner); } catch {} }
 /** Record edits and queue a native save even if recovery storage is full.
  * @param {boolean} shouldRecordHistory Include an undo step.
  * @returns {void} Updates editor state.
@@ -125,10 +129,11 @@ function clearDraft(notebook = activeNotebook(), owner = tabId) { try { if (note
 function save(shouldRecordHistory = true) {
   const notebook = activeNotebook();
   if (!notebook) return;
+  if (notebook.recoveryPending) return;
   notebook.cells = state.cells; notebook.updatedAt = Date.now(); state.notebooks.activeNotebookId = state.activeNotebookId;
   dependencies.update(notebook);
   try { persistDraft(notebook); }
-  catch (error) { console.warn('Local recovery unavailable. Continuing with DSS save.', error); }
+  catch (error) { document.querySelector('#storage-warning').classList.remove('hidden'); console.warn('Local recovery unavailable.', error); }
   if (shouldRecordHistory) recordHistory(state);
   if (!dss.workspaceLoaded) {
     setSavedState('Waiting for the DSS notebook to load before saving…');
@@ -166,7 +171,14 @@ function setKernelStatus(label, state = 'idle') {
   if (!dss.kernel) explorer.reset();
 }
 const kernelService = createKernelService({
-  dss, projectContext, loadProjectContext, flushDssSave, setKernelStatus, jupyterClient,
+  dss, projectContext, loadProjectContext, flushDssSave, setKernelStatus, jupyterClient,dssRequest,activeNotebook,
+  onAutomaticRestart: notebook => {
+    markPreviousSession(notebook);
+    if (notebook !== activeNotebook()) return;
+    setKernelStatus('Connected · kernel restarted','connected');
+    document.querySelector('#kernel-status').title = 'The kernel restarted. Its variables were reset and no cells were rerun.';
+    explorer.sync();
+  },
 });
 const explorer = createVariableExplorer({
   dss, activeNotebook, kernelService, openValidation: frame => validationDialog(frame),
@@ -253,35 +265,73 @@ function nextExecutionOrder() {
 function dssDocumentFor(notebook) {
   return documentFromNotebook(notebook, dss.runtimes.find(item => item.id === notebook.runtimeId));
 }
-const saveCoordinator = createSaveCoordinator({
-  /** Persist against the last server revision. @param {object} notebook Notebook model.
-   * @returns {Promise<void>} Advances the revision after a confirmed write.
-   */
-  write: async notebook => {
-    const payload = await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`, {
-      method: 'PUT', body: JSON.stringify({ notebook: dssDocumentFor(notebook), revision: notebook.revision }),
-    });
-    if (!payload.revision || !Array.isArray(payload.notebook?.cells)) throw new Error('DSS did not confirm the save. Retry to verify.');
-    notebook.revision = payload.revision;
-    notebook.dssContent = payload.notebook;
-  },
-  /** Acknowledge the latest edit. @param {object} notebook Saved notebook.
-   * @returns {void} Clears only this notebook's pending state.
-   */
-  onSaved: notebook => {
-    notebook.unsaved = false;
-    clearDraft(notebook);
-    notebook.saveError = null;
-    if (activeNotebook() === notebook) markSaveSuccessful();
-  },
-  /** Keep failures attached to their notebook. @param {object} notebook Save target.
-   * @param {Error} error Failed request. @returns {void} Updates active status.
-   */
-  onError: (notebook, error) => {
-    notebook.saveError = error;
-    if (activeNotebook() === notebook) setSavedState(error.message, true);
+const saves = new SaveCoordinator({
+  snapshot:dssDocumentFor,
+  write:(notebook,document,expectedRevision) => dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`,{
+    method:'PUT',body:JSON.stringify({notebook:document,expectedRevision}),
+  }),
+  read:notebook => dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`),
+  onSaved:notebook => { clearDraft(notebook); notebook.unsaved = false; },
+  onState:(notebook,status,error) => {
+    notebook.saveError = error || null;
+    if (activeNotebook() !== notebook) return;
+    if (status === 'saved') markSaveSuccessful();
+    else if (status === 'conflict') showSaveConflict(notebook).catch(console.warn);
+    else setSavedState(error?.message || 'Saving to DSS…',Boolean(error));
   },
 });
+const saveCoordinator = {
+  changed:notebook => saves.dirty(notebook),
+  flush:(notebook,retry = false) => saves.flush(notebook,{retry}),
+  async saveNow(notebook) { saves.dirty(notebook); await saves.flush(notebook); },
+  remove:notebook => { saves.dispose(notebook); kernelService.invalidate(notebook); },
+};
+let pendingConflict;
+async function showSaveConflict(notebook) {
+  setSavedState('The notebook changed in DSS.',true);
+  const current = await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`);
+  if (notebook !== activeNotebook()) return;
+  pendingConflict = notebook;
+  document.querySelector('#conflict-summary').textContent = 'DSS has a newer version. Export or save a copy to keep your local edits.';
+  const changes = compareCells(notebook.cells,cellsFromDss(current.notebook));
+  document.querySelector('#conflict-diff').textContent = changes.map(change => change.summary + '\nLocal:\n' +
+    (change.draft?.source || '') + '\nDSS:\n' + (change.dss?.source || '')).join('\n\n') || 'Notebook metadata changed.';
+  document.querySelector('#conflict-modal').classList.remove('hidden');
+}
+document.querySelector('#conflict-export').onclick = () => exportNotebook('ipynb');
+document.querySelector('#conflict-load-dss').onclick = async () => {
+  const notebook = pendingConflict;
+  if (notebook !== activeNotebook() || !window.confirm('Discard local edits and load DSS?')) return;
+  clearDraft(notebook);
+  try {
+    await loadDssNotebook(notebook);
+    kernelService.invalidate(notebook);
+    notebook.historyData = undefined;
+    notebook.saveError = null;
+    notebook.unsaved = false;
+    saves.reset(notebook);
+    state.cells = notebook.cells;
+    resetHistory();
+    renderWorkspace();
+    markSaveSuccessful('Loaded from DSS');
+    document.querySelector('#conflict-modal').classList.add('hidden');
+  } catch (error) { setSavedState(error.message,true); }
+};
+document.querySelector('#conflict-save-copy').onclick = async () => {
+  const notebook = pendingConflict;
+  if (notebook !== activeNotebook()) return;
+  const name = window.prompt('Notebook copy name',notebook.name + ' recovered')?.trim();
+  if (!name) return;
+  try {
+    const payload = await dssRequest('notebooks',{method:'POST',body:JSON.stringify({name,runtimeId:notebook.runtimeId})});
+    const copy = {...notebook,name,id:name,revision:payload.revision,dssContent:payload.notebook,
+      cells:structuredClone(notebook.cells),saveError:null,unsaved:true};
+    state.notebooks.notebooks.push(copy);
+    await saveDssNotebook(copy);
+    document.querySelector('#conflict-modal').classList.add('hidden');
+    await switchNotebook(copy.id);
+  } catch (error) { setSavedState(error.message,true); }
+};
 window.addEventListener('beforeunload', event => {
   if (state.notebooks.notebooks.some(notebook => notebook.unsaved || notebook.saveError)) {
     event.preventDefault();
@@ -387,7 +437,7 @@ async function loadDssNotebook(notebook) {
   notebook.language = 'PYTHON';
   notebook.runtimeId = runtimeIdFor(payload.notebook.metadata?.kernelspec);
   let draft;
-  try { draft = loadDraft(localStorage, draftKey(notebook)); } catch {}
+  try { draft = loadDraft(storage, draftKey(notebook)); } catch {}
 
   if (draft?.cells) showRecoveryChoice(notebook, draft, notebook.cells);
 }
@@ -400,6 +450,7 @@ async function loadDssNotebook(notebook) {
 function showRecoveryChoice(notebook, draft, dssCells) {
   const changes = compareCells(draft.cells, dssCells);
   if (!changes.length) { clearDraft(notebook, draft.owner); return; }
+  notebook.recoveryPending = true;
   pendingRecovery = { notebook, draft, dssCells, changes };
   document.querySelector('#recovery-summary').textContent = `A local draft saved ${new Date(draft.savedAt).toLocaleString()} differs from the current DSS notebook (${changes.length} changed cell${changes.length === 1 ? '' : 's'}).`;
   document.querySelector('#recovery-diff-list').innerHTML = changes.map(change => `<li>${escapeHTML(change.summary)}</li>`).join('');
@@ -418,7 +469,7 @@ async function loadDssWorkspace() {
     if (!notebookPayload.viewer || !notebookPayload.projectKey) throw new Error('DSS viewer unavailable. Reload the plugin backend.');
     storageScope = [notebookPayload.projectKey, notebookPayload.viewer, new URL(dssBackendBridge()('/'), location.href).pathname];
     Object.assign(globalAssistant, loadGlobalAssistantConversations());
-    try { aiAssistant.modelId ||= localStorage.getItem(storageKey('coding-llm-id')) || ''; } catch {}
+    try { aiAssistant.modelId ||= storage.getItem(storageKey('coding-llm-id')) || ''; } catch {}
     bindPanelLayout({ storageKey });
     loadAiModels();
     dss.enabled = true;
@@ -753,6 +804,7 @@ notebookNavigation.bindEvents();
  * @returns {void} Updates editor state.
  */
 function renderWorkspace() {
+  kernelService.select(activeNotebook());
   explorer.sync();
   dependencies.update(activeNotebook(), true);
   renderProjectContext(); renderSqlConnectionSelector(); renderDatasets();
@@ -821,6 +873,7 @@ async function runCell(id) {
   if (execution.busy) { setSavedState('Wait for the running cell or interrupt it.'); return false; }
   const owner = activeNotebook();
   const cell = getCell(id); if (!cell) return;
+  if (owner?.recoveryPending) { setSavedState('Resolve the recovery draft before running.'); return false; }
   if (dss.loading || !dss.workspaceLoaded) { setSavedState('Waiting for the native DSS notebook to finish loading…'); return false; }
   state.activeCellId = id;
   const startedAt = Date.now(); const started = performance.now();
@@ -840,10 +893,16 @@ async function runCell(id) {
     const source = cell.type === 'sql' ? sqlExecutionSource(original) : original;
     if (dss.kernel) schemaCache.delete(dss.kernel);
     const result = await executeInDssKernel(owner, source, outputs => {
-      if (!current()) return;
+      if (!owner.cells.includes(cell) || cell.source !== original) return;
+      if (!current() && !['succeeded','failed'].includes(cell.execution?.status)) return;
       cell.output = { outputs: [...outputs] };
+      if (!cell.running) {
+        cell.dssCell = {...cell.dssCell,outputs:[...outputs]};
+        owner.unsaved = true;
+        saveCoordinator.changed(owner);
+      }
       if (activeNotebook() === owner) updateRenderedCellOutput(cell);
-    });
+    },{owner:cell.id});
     if (!current()) return false;
     debugRuns.set(cell,{kernel:dss.kernel,order:result.executionCount,source:original});
     cell.output = { outputs: result.outputs };
@@ -857,7 +916,8 @@ async function runCell(id) {
     if (!current()) return false;
     cell.output = { outputs: [{ output_type: 'error', ename: 'Execution', evalue: error.message, traceback: [] }] };
     cell.dssCell = { ...cell.dssCell, outputs: cell.output.outputs };
-    setExecution(cell, { status: error.message.includes('may still be running') ? 'unknown' : 'failed' });
+    setExecution(cell, { status: error.code === 'INTERRUPTED' ? 'interrupted' :
+      (error.code === 'RESULT_UNCONFIRMED' || error.message.includes('may still be running')) ? 'unknown' : 'failed' });
     return false;
   } finally {
     execution.busy = false;
@@ -911,39 +971,23 @@ function markPreviousSession(notebook) {
 }
 /** Restart the captured kernel. @returns {Promise<void>} Updates its notebook on success. */
 async function restartKernel() {
-  if (dss.kernel?.notebookId !== activeNotebook()?.id || !dss.kernel) { setSavedState('Kernel will start when you run a cell'); return; }
-  const kernel = dss.kernel;
   const notebook = activeNotebook();
+  if (!notebook || execution.busy) return;
   try {
-    await jupyterRequest(`api/kernels/${encodeURIComponent(kernel.kernelId)}/restart`, { method: 'POST', body: '{}' });
-    kernel.socket.close();
-    if (dss.kernel === kernel) { dss.kernel = null; setKernelStatus('Restarted', 'idle'); }
+    await kernelService.restart(notebook);
     markPreviousSession(notebook);
-    if (activeNotebook() === notebook) setSavedState('Kernel restarted');
-  }
-  catch (error) { setSavedState(`Kernel restart failed: ${error.message}`, true); }
+    setSavedState('Kernel restarted');
+  } catch (error) { setSavedState(error.message,true); }
 }
-/** Save the new environment before reconnecting.
- * @param {object} notebook Target notebook.
- * @returns {Promise<void>} Resolves after processing.
- */
 async function restartKernelWithRuntime(notebook) {
   await saveDssNotebook(notebook);
+  await kernelService.restart(notebook);
   markPreviousSession(notebook);
-  explorer.reset();
-  const previousKernel = dss.kernel;
-  setKernelStatus('Starting…', 'busy');
-  if (previousKernel?.socket) previousKernel.socket.close();
-  dss.kernel = null;
-  // A Jupyter restart retains the old kernelspec. Close the existing DSS
-  // session and create a fresh one so the selected code environment is real.
-  if (previousKernel?.notebookId === notebook.id && previousKernel.dssSessionId) {
-    try { await jupyterRequest(`api/sessions/${encodeURIComponent(previousKernel.dssSessionId)}`, { method: 'DELETE' }); }
-    catch (error) { console.warn('Could not close the previous kernel session.', error); }
-  }
-  await connectDssKernel(notebook);
-  setKernelStatus('Connected', 'connected');
 }
+document.querySelector('#reconnect-kernel').onclick = async () => {
+  try { await kernelService.reconnect(activeNotebook()); }
+  catch (error) { setSavedState(error.message,true); }
+};
 function closeCellMenus() {
   document.querySelectorAll('.cell.more-open, .cell.cell-menu-open').forEach(cell => {
     cell.classList.remove('more-open', 'cell-menu-open');
@@ -1053,7 +1097,12 @@ document.querySelector('#run-all').addEventListener('click', async () => {
   if (execution.stopRequested) setSavedState(`Run all stopped after ${ran} cell${ran === 1 ? '' : 's'}`);
   execution.runningAll = false; renderCells(); renderExecutionControls(); explorer.refresh();
 });
-document.querySelector('#stop-run-all').addEventListener('click', () => { execution.stopRequested = true; setSavedState('Stopping after the current cell…'); });
+document.querySelector('#stop-run-all').addEventListener('click', () => {
+  execution.stopRequested = true;
+  setSavedState('Stopping execution…');
+  if (execution.busy && dss.kernel?.state === 'busy')
+    interruptDssExecution().catch(error => setSavedState(error.message,true));
+});
 document.querySelector('#notebook-download')?.addEventListener('click', () => {
   document.querySelector('#notebook-download-menu')?.classList.toggle('hidden');
   document.querySelector('#notebook-actions-menu')?.classList.add('hidden');
@@ -1099,7 +1148,7 @@ document.querySelector('#dataset-search').addEventListener('input', event => ren
 document.querySelector('#refresh-datasets')?.addEventListener('click', loadProjectContext);
 document.querySelector('#retry-save')?.addEventListener('click', async () => {
   if (!activeNotebook()) return;
-  try { await flushDssSave(activeNotebook()); }
+  try { await saveCoordinator.flush(activeNotebook(),true); }
   catch (error) { setSavedState('Save failed — retry', true); }
 });
 document.querySelector('#executor-selector').addEventListener('change', async event => {
@@ -1214,12 +1263,14 @@ document.querySelector('#done-settings').addEventListener('click', closeSettings
 settingsModal.addEventListener('click', event => { if (event.target === settingsModal) closeSettings(); });
 document.querySelector('#restore-recovery-draft')?.addEventListener('click', () => {
   if (!pendingRecovery || pendingRecovery.notebook !== activeNotebook()) return;
+  pendingRecovery.notebook.recoveryPending = false;
   state.cells = restoreDraft(pendingRecovery.draft.cells, pendingRecovery.dssCells);
   recordHistory(state);
   document.querySelector('#recovery-modal')?.classList.add('hidden'); setSavedState('Recovery draft restored — saving to DSS…'); save(false); renderWorkspace(); pendingRecovery = null;
 });
 document.querySelector('#use-dss-version')?.addEventListener('click', () => {
   if (!pendingRecovery) return;
+  pendingRecovery.notebook.recoveryPending = false;
   clearDraft(pendingRecovery.notebook, pendingRecovery.draft.owner); document.querySelector('#recovery-modal')?.classList.add('hidden'); setSavedState('Using current DSS version'); pendingRecovery = null;
 });
 document.addEventListener('keydown', async event => {

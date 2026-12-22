@@ -20,6 +20,7 @@ assert.equal(compareRuns({steps:[{id:'a',sourceKey:'one'}]}, {steps:[{id:'a',sou
 const live = {kernelId:'existing'};
 const dss = {kernel:live,runtimes:[{id:'env',kernelSpec:{name:'python-env'}}]};
 const requests = [];
+const notebookRequests = [];
 let returnedName = 'python-env';
 globalThis.WebSocket = class extends EventTarget {
   static OPEN = 1;
@@ -28,15 +29,17 @@ globalThis.WebSocket = class extends EventTarget {
   close(){this.dispatchEvent(new Event('close'));}
   send(wire) {
     const {header} = JSON.parse(wire);
-    for (const [msg_type,content] of [['stream',{text:'ignored'}],['execute_reply',{status:'ok',execution_count:1}],['status',{execution_state:'idle'}]]) {
+    const messages = header.msg_type === 'kernel_info_request' ? [['kernel_info_reply',{}]] :
+      [['stream',{text:'ignored'}],['execute_reply',{status:'ok',execution_count:1}]];
+    for (const [msg_type,content] of [...messages,['status',{execution_state:'idle'}]]) {
       this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({parent_header:header,header:{msg_type},content})}));
     }
   }
 };
-const service = createKernelService({dss,projectContext:{key:'TEST'},jupyterClient:{
-  async request(path,options){
+const service = createKernelService({dss,projectContext:{key:'TEST'},dssRequest:async(path,options)=> notebookRequests.push([path,options.method]),jupyterClient:{
+  async request(path,options = {}){
     requests.push([path,options.method,options.body]);
-    return {id:'fresh',name:returnedName};
+    return options.method === 'POST' ? {id:'fresh',kernel:{id:'kernel',name:returnedName}} : [];
   },
   socketUrl:()=>'ws://local',
 }});
@@ -45,10 +48,13 @@ const executed = await service.execute(notebook,'print(1)',null,{session:kernel,
 assert.deepEqual(executed.outputs,[]);
 assert.equal(dss.kernel,live);
 await Promise.all([service.stopVerification(kernel), service.stopVerification(kernel)]);
-assert.deepEqual(requests.map(([path,method]) => [path,method]),[['api/kernels','POST'],['api/kernels/fresh','DELETE']]);
-assert.deepEqual(JSON.parse(requests[0][2]),{name:'python-env',path:'TEST'});
+assert.deepEqual(requests.map(([path,method]) => [path,method]),[['api/sessions',undefined],['api/sessions','POST'],['api/sessions/fresh','DELETE']]);
+const launch = JSON.parse(requests[1][2]);
+assert.equal(launch.kernel.name,'python-env');
+assert.match(launch.path,/^TEST\/Verification /);
+assert.deepEqual(notebookRequests.map(item=>item[1]),['POST','DELETE']);
 assert.equal(dss.kernel,live);
 returnedName = 'wrong-env';
-await assert.rejects(service.startVerification(notebook),/different kernel/);
-assert.deepEqual(requests.slice(-2).map(([path,method]) => [path,method]),[['api/kernels','POST'],['api/kernels/fresh','DELETE']]);
+await assert.rejects(service.startVerification(notebook),/instead of requested kernel/);
+assert.deepEqual(notebookRequests.map(item=>item[1]),['POST','DELETE','POST','DELETE']);
 console.log('Checkpoint, run comparison and clean-kernel lifecycle checks passed.');

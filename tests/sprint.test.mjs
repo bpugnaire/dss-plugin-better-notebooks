@@ -26,25 +26,31 @@ globalThis.WebSocket = class extends EventTarget {
   static OPEN = 1;
   readyState = 1;
   constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('open')));}
+  close(){this.readyState=3;this.dispatchEvent(new Event('close'));}
   send(raw){
     const {header,content} = JSON.parse(raw);
     const emit = (msg_type,data)=>this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({parent_header:header,header:{msg_type},content:data})}));
-    if(content.code==='disconnect'){this.dispatchEvent(new Event('close'));return;}
+    if(header.msg_type==='kernel_info_request'){
+      emit('kernel_info_reply',{}); emit('status',{execution_state:'idle'}); return;
+    }
+    if(content.code==='disconnect'){this.close();return;}
     if(content.code==='timeout')return;
     if(content.code==='early idle')emit('status',{execution_state:'idle'});
     emit('execute_reply',{status:content.silent?'ok':'error',execution_count:7,ename:'ValueError',evalue:'bad input'});
     if(content.code!=='early idle')emit('status',{execution_state:'idle'});
   }
 };
-const service = createKernelService({dss:{runtimes:[]},projectContext:{key:'test'},flushDssSave:async()=>{},setKernelStatus:()=>{},jupyterClient:{request:async()=>({kernel:{id:'test'}}),socketUrl:()=>''}});
 const notebook={id:'n',name:'n'};
+const service = createKernelService({dss:{runtimes:[]},projectContext:{key:'test'},flushDssSave:async()=>{},setKernelStatus:()=>{},activeNotebook:()=>notebook,jupyterClient:{request:async(path,options)=>options?.method==='POST'?{id:'sess',kernel:{id:'test',name:'python3'}}:[],socketUrl:()=>''}});
 for (const code of ['early idle','error']) {
   const result=await service.execute(notebook,code);
   assert.equal(result.executionCount,7);
   assert.equal(result.outputs[0].ename,'ValueError');
 }
-await assert.rejects(service.execute(notebook,'timeout',null,{timeout:10}),/may still be running/);
-await assert.rejects(service.execute(notebook,'disconnect'),/disconnected/i);
+await assert.rejects(service.execute(notebook,'disconnect'),/connection lost/i);
+service.invalidate(notebook);
+await assert.rejects(service.execute(notebook,'timeout',null,{timeout:10}),/timed out/);
+service.invalidate(notebook);
 console.log('Execution and persistence regressions passed.');
 
 import { saveDraft, loadDraft, removeDraft, restoreDraft } from '../webapps/better-notebooks/recovery-drafts.js';

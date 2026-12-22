@@ -190,8 +190,8 @@ error text. They do not store cell output or DataFrame rows.
 
 The notebook keeps up to ten checkpoints and ten verification reports, with
 smaller retention for large histories. Each checkpoint is limited to 500,000
-characters. Verification uses the Jupyter kernel creation API in the DSS
-project. Test that API and kernel permissions on your DSS instance before
+characters. Verification creates a temporary native notebook and starts a separate
+DSS Jupyter session for it. Test session and notebook permissions before
 rolling out to a shared project.
 
 ## Move notebook code into the Flow
@@ -234,3 +234,14 @@ in the editor.
 Publishing and contextual AI use the authenticated DSS viewer. Test with your
 DSS instance's webapp impersonation, project permissions, and LLM Mesh model
 access before wider rollout.
+
+## Reliability delivery
+
+Notebook saves and execution sessions are isolated per notebook. Revision
+checks detect stale saves, recovery drafts survive failed requests, and network
+reconnection never replays user code. Stop interrupts the notebook immediately;
+long calculations are no longer subject to a 90-second frontend deadline.
+
+Run the local JavaScript/Python checks and verify the packaged bundle with
+`pnpm test` after setting up Flask for the test interpreter. This command does
+not launch a browser. Run the separate browser suite with `pnpm run test:browser`. See [setup, limitations and the pending DSS acceptance recipe](docs/reliability.md).

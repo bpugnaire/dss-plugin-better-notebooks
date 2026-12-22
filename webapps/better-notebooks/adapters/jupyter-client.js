@@ -1,3 +1,4 @@
+import { jupyterRequestError } from '../modules/jupyter-errors.js';
 /** Same-origin Jupyter transport and DSS XSRF compatibility. */
 export function createJupyterClient({ documentRef = document, locationRef = window.location, fetchImpl = fetch }) {
   let bootstrap = null;
@@ -24,7 +25,7 @@ export function createJupyterClient({ documentRef = document, locationRef = wind
       const argument = token ? `${separator}_xsrf=${encodeURIComponent(token)}` : '';
       const response = await fetchImpl(`/jupyter/${path.replace(/^\//, '')}${argument}`, { credentials: 'same-origin', headers, ...options });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.message || payload.reason || `Jupyter request failed (${response.status})`);
+      if (!response.ok) throw jupyterRequestError(payload,response.status,method,path);
       return payload;
     },
     socketUrl(kernelId, sessionId) {

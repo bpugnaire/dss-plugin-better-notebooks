@@ -1,6 +1,9 @@
-# Architecture and delivery path
+# Architecture
 
-## What this component is today
+Better Notebooks is a standard Dataiku HTML/JavaScript plugin webapp. Its native
+mode reads and writes project Jupyter notebook documents through the Python
+backend and connects directly to DSS's same-origin Jupyter HTTP/WebSocket
+transport. The frontend has no server credentials in browser storage.
 
 `webapps/better-notebooks` is a standard Dataiku HTML/JavaScript webapp component.
 It runs inside DSS. The project notebook list and notebook contents come from
@@ -8,33 +11,37 @@ the native Jupyter notebook APIs. Browser storage holds only UI layout,
 recovery drafts, and assistant preferences and conversation state. An empty or
 failed DSS response never falls back to example notebooks or outputs.
 
-The component is an instantiable project webapp, rather than an override of the
-native DSS notebook editor. It reads and writes the same native Jupyter notebook
-documents: cell changes, Markdown, reordering, and selected kernel metadata
-round-trip to DSS. Create, copy, and delete use their matching native actions.
-Rename is implemented as an explicit copy/delete operation because DSS exposes
-no native rename endpoint; it warns the user and stops any active session for
-the old name. The project endpoint returns metadata only—dataset rows are never
-returned by this endpoint.
+## Responsibilities
 
-## Runtime boundary
+- `app-runtime.js` orchestrates notebook navigation, editing and UI actions.
+- The save coordinator owns per-notebook debounce, single-flight requests,
+  revision tracking and generation-safe acknowledgement. The backend checks
+  revisions under a per-project/notebook process lock.
+- The session registry owns native session discovery, socket routing, pending
+  requests, display updates, probing, reconnect and invalidation.
+- The execution queue serializes requests per notebook and cancels pending work
+  on interrupt, failure or uncertain completion. Different notebooks can run
+  concurrently.
+- Document serialization preserves the native nbformat fields and cell IDs.
+  Recovery storage is browser-local, scoped to project, webapp and notebook.
 
-The frontend reads the webapp configuration through `dataiku.getWebAppConfig()`
-when that API is available. Nothing else in the UI should directly depend on a
-Dataiku transport API. Future integration code belongs behind the following
-interfaces:
+The project-context endpoint returns project and dataset metadata; preview rows
+are obtained separately. SQL executes using a selected connection through
+`SQLExecutor2`. AI assistance uses the project's configured LLM Mesh models.
+Folder organization and open-tab metadata remain local display preferences;
+DSS has no notebook-folder tree to mirror.
 
-| Capability | Adapter responsibility | First validation |
-| --- | --- | --- |
-| Project datasets | List datasets and schemas; insert safe loading snippets | Read-only project API call |
-| Notebook storage | Read/write native Jupyter documents | Round-trip one sample notebook |
-| Python execution | Connect to the notebook’s DSS Jupyter session and return stdout/results | Execute `1 + 1` |
-| SQL execution | Submit SQL with an explicitly selected connection/warehouse | Execute `SELECT 1` |
-| AI completion | Send only the current line and intended language to an approved model endpoint | One-line completion, opt-in |
+## Failure boundaries
 
-Each adapter must enforce project permissions and return structured errors that
-the UI can display. Credentials, warehouse settings, and model keys must never
-be stored in browser storage.
+Async execution and persistence carry their originating notebook rather than
+consulting the currently selected tab. A finished save only clears the recovery
+draft if it acknowledges every local edit. Conflicts suspend further automatic
+writes. Disconnections preserve partial output and never replay code.
+
+Native rename is a copy/delete operation; deleting the source stops its native
+sessions. Runtime changes stop the existing session and create a fresh notebook session
+with the requested kernelspec, keeping launch context on the DSS session path. These operations wait for saves and refuse
+unresolved execution or recovery states.
 
 ## Application structure
 
@@ -119,10 +126,10 @@ The original inline HTML output explorer remains a snapshot of rendered rows.
 
 ## Verification and checkpoint storage
 
-Verification starts a dedicated kernel with Jupyter's kernel creation API
+Verification starts a dedicated kernel in a temporary native notebook session
 using the notebook's resolved kernelspec and DSS project path. It leaves the
 interactive connection and saved cell outputs alone. A stop request shuts down
-the verification kernel. The report distinguishes execution status from
+the verification kernel and removes the temporary notebook. The report distinguishes execution status from
 shutdown failure.
 
 Metadata under `betterNotebooksHistory` contains source-only checkpoint
@@ -160,3 +167,22 @@ a passing DataFrame, then verify an incompatible DataFrame fails before
 writing. Import an extracted module using the project's Python environment.
 Verify an authenticated viewer can use only the LLM Mesh models available to
 that viewer.
+
+The backend cannot provide atomic compare-and-swap across native DSS editors
+or other backend processes. Session paths, permissions, kernelspec discovery,
+XSRF and WebSocket behavior must be checked on an identified DSS deployment.
+See [reliability delivery and acceptance recipe](reliability.md).
+
+## Build and verification
+
+Python hover help reads signatures, docstrings, imports and selected inferred
+types from the current cell and preceding Python cells. It can show notebook
+definitions and common pandas/Dataiku help before execution, without starting
+a kernel. An already connected idle kernel can still supply richer runtime
+documentation. Unknown imported members show their import path; dynamic object
+details require execution.
+
+Editable source and local modules are bundled into the checked-in webapp
+`app.js` using `pnpm run build:webapp`. `pnpm test` runs local checks only and
+verifies that the shipped bundle matches the source. Browser tests are a
+separate opt-in command; DSS acceptance remains the publication gate.

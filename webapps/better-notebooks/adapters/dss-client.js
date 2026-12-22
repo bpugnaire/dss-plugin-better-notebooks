@@ -10,7 +10,7 @@ export function createDssClient(getBackendUrl, fetchImpl = fetch) {
     async request(path, options = {}) {
       const response = await fetchImpl(urlFor(path), { headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }, ...options });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `DSS request failed (${response.status})`);
+      if (!response.ok) throw Object.assign(new Error(payload.error || `DSS request failed (${response.status})`), {status:response.status,code:payload.code,revision:payload.revision});
       return payload;
     },
     async stream(path, body, onEvent) {

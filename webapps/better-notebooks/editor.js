@@ -1,3 +1,4 @@
+import { pythonSourceHelp } from './modules/python-hover.js';
 import { EditorState, StateEffect, StateField } from '@codemirror/state';
 import { EditorView, keymap, hoverTooltip, Decoration, WidgetType } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
@@ -138,14 +139,14 @@ function completionSource(type, datasets, symbols = [], connections = [], onComp
   };
 }
 
-function hoverFor(datasets, symbols = [], connections = [], onInspect = null) {
+function hoverFor(datasets, symbols = [], connections = [], onInspect = null, sourceContext = () => [], type = 'python') {
   return hoverTooltip(async (view, pos) => {
     const word = view.state.wordAt(pos);
     if (!word) return null;
     const name = view.state.sliceDoc(word.from, word.to);
     const dataset = datasets.find(item => item.name === name);
     const column = datasets.flatMap(item => (item.columns || []).map(value => ({ dataset: item, column: value }))).find(item => item.column.name === name);
-    const pythonDoc = PYTHON_HOVERS[name];
+    const pythonDoc = type === 'python' ? pythonSourceHelp(view.state.doc.toString(), word.to, sourceContext()) || PYTHON_HOVERS[name] : '';
     const liveSymbols = typeof symbols === 'function' ? symbols() : symbols;
     const symbol = liveSymbols.find(item => item.name === name);
     const connection = connections.find(item => item.name === name);
@@ -188,14 +189,14 @@ function languageFor(type) {
   return python();
 }
 
-export function mount({ id, parent, source, type, datasets, symbols = [], connections = [], onChange, onRun, onRunAndAdvance, onInspect = null, onComplete = null, onColumns = null, onNavigate = null }) {
+export function mount({ id, parent, source, type, datasets, symbols = [], connections = [], onChange, onRun, onRunAndAdvance, onInspect = null, onComplete = null, onColumns = null, onNavigate = null, sourceContext = () => [] }) {
   const language = languageFor(type);
   const view = new EditorView({
     state: EditorState.create({
       doc: source,
       extensions: [
         history(), language, notebookLightTheme, syntaxHighlighting(defaultHighlightStyle, { fallback: true }), bracketMatching(), indentOnInput(), closeBrackets(), reviewDiffField,
-        autocompletion({ override: [completionSource(type, datasets, symbols, connections, onComplete, onColumns)], activateOnTyping: true, activateOnTypingDelay: 120 }), hoverFor(datasets, symbols, connections, onInspect),
+        autocompletion({ override: [completionSource(type, datasets, symbols, connections, onComplete, onColumns)], activateOnTyping: true, activateOnTypingDelay: 120 }), hoverFor(datasets, symbols, connections, onInspect, sourceContext, type),
         keymap.of([
           { key: 'F12', run: () => { onNavigate?.('definition'); return Boolean(onNavigate); } },
           { key: 'Shift-F12', run: () => { onNavigate?.('references'); return Boolean(onNavigate); } },
