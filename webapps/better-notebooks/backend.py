@@ -1,18 +1,16 @@
-"""DSS project context and native notebook storage adapters."""
-
-import ast
-import hashlib
-import threading
-import uuid
 from contextlib import contextmanager
+import threading
+import hashlib
+from typing import Optional, Union
+import ast
 import json
 import re
 
 import dataiku
-from flask import Response, jsonify, request, stream_with_context
+from flask import Response, g, jsonify, request, stream_with_context
+from backend_services import cell_symbols, NotebookConflict, revision, NOTEBOOK_NAME_ERROR, NotebookService, valid_notebook_name
 
 
-NOTEBOOK_NAME = re.compile(r"^[\w .-]{1,100}$", re.UNICODE)
 MAX_CHECK_SOURCE_LENGTH = 200_000
 MAX_AI_SOURCE_LENGTH = 100_000
 MAX_AI_QUESTION_LENGTH = 10_000
@@ -88,14 +86,15 @@ def runtime_for(runtime_id):
     return next((item for item in available_runtimes() if item["id"] == runtime_id), None)
 
 
-def available_llms():
-    """List text-generation models the current project user can actually use."""
+def available_llms(project: Optional[object] = None) -> list:
+    """Return model summaries for the given project handle or the default project."""
     try:
-        all_models = current_project().list_llms()
+        project = project if project is not None else current_project()
+        all_models = project.list_llms()
         try:
             # Dataiku calls chat/code-capable models GENERIC_COMPLETION. The
             # similarly named TEXT_GENERATION value is not a valid purpose.
-            models = current_project().list_llms(purpose="GENERIC_COMPLETION") or all_models
+            models = project.list_llms(purpose="GENERIC_COMPLETION") or all_models
         except TypeError:
             # DSS versions prior to the purpose selector are still supported.
             models = all_models
@@ -169,17 +168,6 @@ def configured_coding_llm_id():
         return str(dataiku.get_webapp_config().get("coding_llm_id") or "").strip()
     except Exception:
         return ""
-
-
-def empty_notebook(kernel_spec):
-    return {
-        "nbformat": 4,
-        "nbformat_minor": 5,
-        "metadata": {"kernelspec": kernel_spec, "language_info": {"name": "python"}},
-        "cells": [{
-            "id": uuid.uuid4().hex, "cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": [],
-        }],
-    }
 
 
 @app.route("/project-context", methods=["GET"])
@@ -270,47 +258,67 @@ def preview_dataset(dataset_name):
         return jsonify({"error": "Could not preview this dataset: %s" % error}), 400
 
 
-@app.route("/notebooks", methods=["GET"])
-def list_notebooks():
-    notebooks = [{
-        "name": item.name,
-        "language": item.language,
-        "kernelSpec": item.kernel_spec,
-    } for item in current_project().list_jupyter_notebooks(as_type="listitems")]
-    return jsonify({"notebooks": sorted(notebooks, key=lambda item: item["name"].lower())})
+@app.before_request
+def identify_notebook_viewer() -> Optional[tuple]:
+    """Bind notebook and dataset writes to the authenticated viewer. Return None or a denial tuple."""
+    if request.endpoint not in {"list_notebooks", "get_notebook", "create_notebook", "save_notebook",
+                                "copy_notebook", "rename_notebook", "delete_notebook", "create_managed_dataset", "notebook_handoff", "list_llm_models", "stream_notebook_assistant"}:
+        return None
+    try:
+        client = dataiku.api_client()
+        g.viewer = client.get_auth_info_from_browser_headers(dict(request.headers))["authIdentifier"]
+        if not g.viewer:
+            raise ValueError("Missing authenticated user")
+        key = client.get_default_project().project_key
+        if client.get_auth_info()["authIdentifier"] != g.viewer:
+            client = client.get_user(g.viewer).get_client_as()
+        g.viewer_project = client.get_project(key)
+    except Exception:
+        return jsonify({"error": "Cannot establish viewer permissions. Check DSS webapp impersonation."}), 403
+    return None
 
 
-@app.route("/notebooks/<path:notebook_name>", methods=["GET"])
-def get_notebook(notebook_name):
-    content = current_project().get_jupyter_notebook(notebook_name).get_content().get_raw()
+def document_response(content: dict) -> Response:
+    """Return a JSON Response containing native content (dict) and its revision."""
     return notebook_response(content)
 
 
+@app.route("/notebooks", methods=["GET"])
+def list_notebooks() -> Response:
+    """Return a JSON Response with visible notebooks and the browser storage scope."""
+    return jsonify({"notebooks": NotebookService(g.viewer_project).list(), "viewer": g.viewer, "projectKey": g.viewer_project.project_key})
+
+
+@app.route("/notebooks/<path:notebook_name>", methods=["GET"])
+def get_notebook(notebook_name: str) -> Response:
+    """Return a document Response for notebook_name (str)."""
+    return document_response(NotebookService(g.viewer_project).get(notebook_name))
+
+
 @app.route("/notebooks", methods=["POST"])
-def create_notebook():
+def create_notebook() -> tuple:
+    """Return a tuple of the new document or error Response and HTTP status."""
     payload = request.get_json(force=True) or {}
     name = str(payload.get("name", "")).strip()
-    if not NOTEBOOK_NAME.match(name):
-        return jsonify({"error": "Notebook names may contain letters, numbers, spaces, dots, dashes, and underscores."}), 400
+    if not valid_notebook_name(name):
+        return jsonify({"error": NOTEBOOK_NAME_ERROR}), 400
     runtime = runtime_for(payload.get("runtimeId", "dss_builtin"))
     if runtime is None:
         return jsonify({"error": "The selected Python runtime is not available."}), 400
-    project = current_project()
-    project.create_jupyter_notebook(name, empty_notebook(runtime["kernelSpec"]))
-    return notebook_response(project.get_jupyter_notebook(name).get_content().get_raw()), 201
+    return document_response(NotebookService(g.viewer_project).create(name, runtime["kernelSpec"])), 201
 
 
 @app.route("/notebooks/<path:notebook_name>", methods=["PUT"])
-def save_notebook(notebook_name):
-    """Persist an edited native notebook, preserving its nbformat document."""
+def save_notebook(notebook_name: str) -> Union[Response, tuple]:
+    """Save notebook_name (str). Return a document Response or an error tuple."""
     payload = request.get_json(force=True) or {}
     content = payload.get("notebook")
     if not isinstance(content, dict) or not isinstance(content.get("cells"), list):
         return jsonify({"error": "A valid Jupyter notebook document is required."}), 400
-    expected_revision = payload.get("expectedRevision")
+    expected_revision = payload.get("expectedRevision") or payload.get("revision")
     if not expected_revision:
         return jsonify({"error": "Reload the notebook before saving.", "code": "REVISION_REQUIRED"}), 428
-    project = current_project()
+    project = g.viewer_project
     with notebook_lock(project, notebook_name):
         notebook_content = project.get_jupyter_notebook(notebook_name).get_content()
         current = notebook_content.get_raw()
@@ -330,39 +338,92 @@ def save_notebook(notebook_name):
 
 
 @app.route("/notebooks/<path:notebook_name>/rename", methods=["POST"])
-def rename_notebook(notebook_name):
-    """Rename by copy/delete; DSS has no native Jupyter-notebook rename endpoint."""
+def rename_notebook(notebook_name: str) -> Union[Response, tuple]:
+    """Rename notebook_name (str). Return a JSON Response or error tuple."""
     payload = request.get_json(force=True) or {}
     next_name = str(payload.get("name", "")).strip()
-    if not NOTEBOOK_NAME.match(next_name):
-        return jsonify({"error": "Notebook names may contain letters, numbers, spaces, dots, dashes, and underscores."}), 400
+    if not valid_notebook_name(next_name):
+        return jsonify({"error": NOTEBOOK_NAME_ERROR}), 400
     if next_name == notebook_name:
         return jsonify({"name": notebook_name})
-    project = current_project()
-    source = project.get_jupyter_notebook(notebook_name)
-    content = source.get_content().get_raw()
-    project.create_jupyter_notebook(next_name, content)
-    source.delete()
+    NotebookService(g.viewer_project).copy(notebook_name, next_name, delete_source=True)
     return jsonify({"name": next_name})
 
 
 @app.route("/notebooks/<path:notebook_name>/copy", methods=["POST"])
-def copy_notebook(notebook_name):
-    """Copy a native notebook without turning it into a browser-only draft."""
+def copy_notebook(notebook_name: str) -> Union[Response, tuple]:
+    """Copy notebook_name (str). Return a Response and HTTP status tuple."""
     payload = request.get_json(force=True) or {}
     next_name = str(payload.get("name", "")).strip()
-    if not NOTEBOOK_NAME.match(next_name):
-        return jsonify({"error": "Notebook names may contain letters, numbers, spaces, dots, dashes, and underscores."}), 400
-    project = current_project()
-    content = project.get_jupyter_notebook(notebook_name).get_content().get_raw()
-    project.create_jupyter_notebook(next_name, content)
-    return notebook_response(project.get_jupyter_notebook(next_name).get_content().get_raw()), 201
+    if not valid_notebook_name(next_name):
+        return jsonify({"error": NOTEBOOK_NAME_ERROR}), 400
+    return document_response(NotebookService(g.viewer_project).copy(notebook_name, next_name)), 201
 
 
 @app.route("/notebooks/<path:notebook_name>", methods=["DELETE"])
-def delete_notebook(notebook_name):
-    current_project().get_jupyter_notebook(notebook_name).delete()
+def delete_notebook(notebook_name: str) -> Response:
+    """Delete notebook_name (str) and return a confirmation Response."""
+    NotebookService(g.viewer_project).delete(notebook_name)
     return jsonify({"deleted": notebook_name})
+
+
+@app.route("/cell-symbols", methods=["POST"])
+def analyze_cells() -> Union[Response, tuple]:
+    """Return ordered symbol summaries as a JSON Response or an error tuple for invalid batches."""
+    payload = request.get_json(silent=True)
+    sources = payload.get("sources") if isinstance(payload, dict) else None
+    if not isinstance(sources, list) or len(sources) > 100 or any(
+        not isinstance(source, str) or len(source) > MAX_CHECK_SOURCE_LENGTH for source in sources
+    ) or sum(map(len, sources)) > 1_000_000:
+        return jsonify({"error": "Invalid source batch."}), 400
+    return jsonify({"symbols": [cell_symbols(source) for source in sources]})
+
+
+@app.route("/handoff/<operation>", methods=["POST"])
+def notebook_handoff(operation: str) -> Union[Response, tuple]:
+    """Preview or publish a notebook handoff by operation (str). Return JSON or an error tuple."""
+    from flow_handoff import preview, publish
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or operation not in ("preview", "publish"):
+        return jsonify({"error": "Invalid notebook handoff."}), 400
+    if payload.get("mode") == "recipe" and not runtime_for(payload.get("runtime")):
+        return jsonify({"error": "The selected Python environment is unavailable."}), 400
+    try:
+        return jsonify((preview if operation == "preview" else publish)(g.viewer_project, payload))
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except Exception as error:
+        return jsonify({"error": "DSS could not complete the handoff: " + str(error)}), 502
+
+
+@app.route("/python-tools", methods=["POST"])
+def python_tools() -> Union[Response, tuple]:
+    """Return Ruff output or module symbol locations as JSON, or an error response tuple."""
+    from python_tools import run_ruff, symbol_locations
+    from subprocess import TimeoutExpired
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Invalid Python tools request."}), 400
+    action = payload.get("action")
+    if action == "symbols":
+        name, sources = payload.get("name"), payload.get("sources")
+        if (not isinstance(name, str) or not name.isidentifier() or len(name) > 256 or
+            not isinstance(sources, list) or len(sources) > 100 or
+            any(not isinstance(s, str) or len(s) > MAX_CHECK_SOURCE_LENGTH for s in sources) or
+            sum(map(len, sources)) > 1_000_000):
+            return jsonify({"error": "Invalid symbol search."}), 400
+        return jsonify({"locations": [symbol_locations(source, name) for source in sources]})
+    source = payload.get("source")
+    if action not in ("check", "format") or not isinstance(source, str) or len(source) > MAX_CHECK_SOURCE_LENGTH:
+        return jsonify({"error": "Invalid Ruff request or cell exceeds 200,000 characters."}), 400
+    try:
+        return jsonify(run_ruff(source, action))
+    except (RuntimeError, OSError, TimeoutExpired) as error:
+        return jsonify({"error": str(error)}), 503
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 422
 
 
 @app.route("/python-check", methods=["POST"])
@@ -389,8 +450,9 @@ def list_python_runtimes():
 
 
 @app.route("/llm-models", methods=["GET"])
-def list_llm_models():
-    models = available_llms()
+def list_llm_models() -> Response:
+    """Return the viewer's accessible coding models as a JSON Response."""
+    models = available_llms(g.viewer_project)
     configured = configured_coding_llm_id()
     default_id = configured if any(model["id"] == configured for model in models) else (models[0]["id"] if models else "")
     return jsonify({"models": models, "defaultModelId": default_id})
@@ -461,7 +523,7 @@ def stream_notebook_assistant():
     snapshot = json.dumps(notebook, ensure_ascii=False)
     if len(snapshot) > MAX_GLOBAL_ASSISTANT_CONTEXT_LENGTH:
         return jsonify({"error": "This notebook is too large to send in one assistant request."}), 400
-    models = available_llms()
+    models = available_llms(g.viewer_project)
     requested_id = str(payload.get("modelId") or configured_coding_llm_id() or (models[0]["id"] if models else ""))
     if not models or not any(model["id"] == requested_id for model in models):
         return jsonify({"error": "No selected LLM Mesh coding model is available for this project."}), 400
@@ -495,7 +557,7 @@ The snapshot may include activeCell and selectedCellIds. When the user says "thi
     conversation_context = "\n".join(history_lines) or "(No earlier conversation.)"
     prompt = "Conversation so far:\n%s\n\nLatest user request:\n%s\n\nCurrent notebook snapshot:\n%s" % (conversation_context, question, snapshot)
     try:
-        completion = current_project().get_llm(requested_id).new_completion()
+        completion = g.viewer_project.get_llm(requested_id).new_completion()
         completion.with_message(system_prompt, role="system")
         completion.with_message(prompt, role="user")
         completion.settings["maxOutputTokens"] = 3000
@@ -569,17 +631,17 @@ The snapshot may include activeCell and selectedCellIds. When the user says "thi
 
 
 @app.route("/datasets", methods=["POST"])
-def create_managed_dataset():
-    """Create a DSS managed dataset for an explicit DataFrame write cell."""
+def create_managed_dataset() -> tuple:
+    """Create a managed dataset and return a tuple of Response and HTTP status."""
     payload = request.get_json(force=True) or {}
     name = str(payload.get("name", "")).strip()
     connection = str(payload.get("connection", "")).strip()
-    if not NOTEBOOK_NAME.match(name):
+    if not valid_notebook_name(name):
         return jsonify({"error": "Dataset names may contain letters, numbers, spaces, dots, dashes, and underscores."}), 400
     if not connection:
         connection = "filesystem_managed"
     try:
-        builder = current_project().new_managed_dataset(name)
+        builder = g.viewer_project.new_managed_dataset(name)
         builder.with_store_into(connection)
         builder.create()
     except Exception as error:

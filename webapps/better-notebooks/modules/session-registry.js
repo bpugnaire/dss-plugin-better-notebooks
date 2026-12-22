@@ -171,11 +171,11 @@ export class SessionRegistry {
       if (s.state !== 'idle') this.setState(s, 'unknown');
     });
   }
-  send(s, type, content, kind, timeout) {
+  send(s, type, content, kind, timeout, options = {}) {
     if (s.invalid || s.socket?.readyState !== 1) return Promise.reject(uncertainError('Kernel is disconnected.'));
     const message = jupyterMessage(type, content, s.sessionId);
     return new Promise((resolve, reject) => {
-      const r = { kind, resolve, reject, outputs: [], displays: new Map(), reply: false, idle: false };
+      const r = { ...options, kind, resolve, reject, outputs: [], displays: new Map(), reply: false, idle: false };
       if (timeout) r.timeout = this.clock.setTimeout(() => {
         s.pending.delete(message.header.msg_id);
         const error = uncertainError(`${kind === 'info' ? 'Kernel readiness' : 'Kernel response'} timed out after ${timeout / 1000} seconds.`);
@@ -184,21 +184,21 @@ export class SessionRegistry {
           error.readinessDetail = r.reply ? 'A kernel_info_reply was received, but no matching idle status arrived.' : 'No kernel_info_reply was received for the latest readiness probe.';
           error.message += ` ${error.readinessDetail}`;
         }
+        if (kind === 'execute') this.setState(s, 'unknown');
         reject(error);
       }, timeout);
       s.pending.set(message.header.msg_id, r);
+      if (r.owner) s.owners.set(r.owner, message.header.msg_id);
       try { s.socket.send(JSON.stringify({ ...message, channel: 'shell' })); }
       catch (error) { this.clock.clearTimeout(r.timeout); s.pending.delete(message.header.msg_id); reject(uncertainError(error.message)); }
     });
   }
-  execute(s, source, onOutput, { silent = false, owner = null } = {}) {
+  execute(s, source, onOutput, { silent = false, owner = null, expressions = {}, discardOutput = false, timeout } = {}) {
     if (s.state !== 'idle') return Promise.reject(uncertainError('Kernel is busy or its state is unknown. Reconnect or restart before running.'));
     if (owner) this.clearOutputs(s.notebook, owner);
     this.setState(s, 'busy');
-    const promise = this.send(s, 'execute_request', { code: source, silent, store_history: !silent, user_expressions: {}, allow_stdin: false, stop_on_error: true }, 'execute');
-    const last = [...s.pending.entries()].at(-1);
-    if (last) { const [id, request] = last; request.onOutput = onOutput; request.owner = owner; if (owner) s.owners.set(owner, id); }
-    return promise;
+    return this.send(s, 'execute_request', { code:source,silent,store_history:!silent,
+      user_expressions:expressions,allow_stdin:false,stop_on_error:true }, 'execute',timeout,{owner,onOutput,discardOutput});
   }
   message(s, message) {
     const type = message.header?.msg_type; const content = message.content || {}; const id = message.parent_header?.msg_id;
@@ -227,17 +227,17 @@ export class SessionRegistry {
     }
     if (r.kind !== 'execute') return;
     s.displays.set(id, r);
-    if (reduceOutput(r, message)) r.onOutput?.(r.outputs);
+    if ((!r.discardOutput || type === 'error') && reduceOutput(r, message)) r.onOutput?.(r.outputs);
     if (type === 'execute_reply') {
-      r.reply = true; r.executionCount = content.execution_count;
+      r.reply = true; r.executionCount = content.execution_count; r.expressions = content.user_expressions;
       if (content.status === 'error' && !r.outputs.some(output => output.output_type === 'error')) r.outputs.push({ output_type: 'error', ename: content.ename, evalue: content.evalue, traceback: content.traceback || [] });
       if (content.status === 'aborted') r.aborted = true;
-      if (!r.idle) r.timeout = this.clock.setTimeout(() => { s.pending.delete(id); this.setState(s, 'unknown'); r.reject(uncertainError('Execution reply received without an idle confirmation.')); this.onDisconnect(s.notebook); }, 10000);
+      if (!r.idle && !r.timeout) r.timeout = this.clock.setTimeout(() => { s.pending.delete(id); this.setState(s, 'unknown'); r.reject(uncertainError('Execution reply received without an idle confirmation.')); this.onDisconnect(s.notebook); }, 10000);
     }
     if (type === 'status' && content.execution_state === 'idle') r.idle = true;
     if (r.reply && r.idle) {
       if (r.aborted) { this.clock.clearTimeout(r.timeout); s.pending.delete(id); r.reject(Object.assign(new Error('Execution interrupted.'), { code: 'INTERRUPTED' })); }
-      else this.finish(s, id, { outputs: r.outputs, executionCount: r.executionCount });
+      else this.finish(s, id, { outputs: r.outputs, executionCount: r.executionCount, ...(r.expressions ? {expressions:r.expressions} : {}) });
       if (!r.displays.size) s.displays.delete(id);
     }
   }

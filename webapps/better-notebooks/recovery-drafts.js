@@ -1,14 +1,42 @@
 import { canonicalDocument } from './modules/save-coordinator.js';
-
 /** Browser recovery drafts and deterministic notebook comparison. */
-export function saveDraft(storage, key, cells) {
-  storage.setItem(key, JSON.stringify({ savedAt: Date.now(), cells }));
+/** Store source and native metadata without copying rich results or transient UI state.
+ * @param {Storage} storage Browser storage. @param {string} key Scoped recovery key.
+ * @param {object[]} cells Current editor cells. @param {string} owner Originating tab.
+ * @returns {void} Writes the recovery snapshot.
+ */
+export function saveDraft(storage, key, cells, owner) {
+  const draft = cells.map(({ id, type, source, collapsed, dssCell }) => ({
+    id, type, source, collapsed,
+    dssCell: dssCell && { id:dssCell.id, metadata:dssCell.metadata, attachments:dssCell.attachments },
+  }));
+  storage.setItem(key, JSON.stringify({ owner, savedAt: Date.now(), cells: draft }));
+}
+
+/** Reuse unchanged cells from DSS while dropping stale output on edited cells.
+ * @param {object[]} cells Draft cells. @param {object[]} current Current DSS cells.
+ * @returns {object[]} Restored notebook.
+ */
+export function restoreDraft(cells, current) {
+  const byId = new Map(current.map(cell => [cell.id, cell]));
+  return cells.map(cell => {
+    const native = byId.get(cell.id);
+    if (native && native.type === cell.type && native.source === cell.source)
+      return { ...native, collapsed:cell.collapsed };
+    return { ...cell, output:'', running:false, execution:{ status:'modified' } };
+  });
 }
 export function loadDraft(storage, key) {
   try { const draft = JSON.parse(storage.getItem(key) || 'null'); return Array.isArray(draft?.cells) ? draft : null; }
   catch { return null; }
 }
-export function removeDraft(storage, key) { storage.removeItem(key); }
+/** Clear only the draft this tab wrote or explicitly dismissed.
+ * @param {Storage} storage Browser storage. @param {string} key Scoped recovery key.
+ * @param {string} owner Expected draft owner. @returns {void} Removes a matching entry.
+ */
+export function removeDraft(storage, key, owner) {
+  if (loadDraft(storage, key)?.owner === owner) storage.removeItem(key);
+}
 function comparableExecution(cell) {
   const value = cell.execution || {};
   return { ...value, status: ['running', 'queued'].includes(value.status) ? 'uncertain' : value.status };
@@ -19,7 +47,7 @@ function cellDifferences(draft, dss) {
   if (draft.source !== dss.source) differences.push('source');
   if (Boolean(draft.collapsed) !== Boolean(dss.collapsed)) differences.push('collapsed state');
   const outputs = cell => cell.dssCell?.outputs || cell.output?.outputs || [];
-  if (canonicalDocument(outputs(draft)) !== canonicalDocument(outputs(dss))) differences.push('outputs');
+  if ((draft.execution || draft.output || draft.dssCell?.outputs) && canonicalDocument(outputs(draft)) !== canonicalDocument(outputs(dss))) differences.push('outputs');
   // Older drafts did not record execution states; do not invent a comparison.
   if (draft.execution && dss.execution && canonicalDocument(comparableExecution(draft)) !== canonicalDocument(comparableExecution(dss))) differences.push('execution state');
   return differences;

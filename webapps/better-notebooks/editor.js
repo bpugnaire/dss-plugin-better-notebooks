@@ -1,3 +1,4 @@
+import { pythonSourceHelp } from './modules/python-hover.js';
 import { EditorState, StateEffect, StateField } from '@codemirror/state';
 import { EditorView, keymap, hoverTooltip, Decoration, WidgetType } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
@@ -7,7 +8,6 @@ import { setDiagnostics } from '@codemirror/lint';
 import { python } from '@codemirror/lang-python';
 import { sql } from '@codemirror/lang-sql';
 import { markdown } from '@codemirror/lang-markdown';
-import { pythonSourceHelp } from './modules/python-hover.js';
 
 const editors = new Map();
 const silentUpdates = new Set();
@@ -54,7 +54,21 @@ const PYTHON_WORDS = [
 const SQL_WORDS = [
   'SELECT', 'FROM', 'WHERE', 'GROUP BY', 'ORDER BY', 'LIMIT', 'JOIN', 'LEFT JOIN', 'INNER JOIN', 'COUNT', 'AVG', 'SUM',
 ].map(label => ({ label, type: 'keyword' }));
-
+const PYTHON_HOVERS = {
+  len: 'len(object) → number of items',
+  print: 'print(*objects) → writes a text representation',
+  range: 'range(start, stop, step) → integer sequence',
+  sorted: 'sorted(iterable) → new sorted list',
+  dataiku: 'Dataiku Python API module',
+  Dataset: 'dataiku.Dataset(name) → handle to a DSS project dataset',
+  get_dataframe: 'get_dataframe(...) → pandas.DataFrame loaded from the DSS dataset',
+  DataFrame: 'pandas.DataFrame(data) → labeled two-dimensional tabular data',
+  head: 'head(n=5) → first n rows of a DataFrame or Series',
+  describe: 'describe(...) → descriptive statistics for a DataFrame or Series',
+  groupby: 'groupby(by, ...) → groups a DataFrame for aggregation',
+  merge: 'merge(right, ...) → joins two DataFrames',
+  read_csv: 'pandas.read_csv(path, ...) → DataFrame loaded from CSV data',
+};
 
 function completeWithTab(view) {
   if (acceptCompletion(view)) return true;
@@ -79,8 +93,30 @@ function formatInspection(value, name) {
   return [signature || name, summary].filter(Boolean).join('\n\n');
 }
 
-function completionSource(type, datasets, symbols = [], connections = [], onComplete = null) {
+/** Build notebook and kernel completion sources.
+ * @param {string} type Cell language. @param {object[]} datasets Project datasets.
+ * @param {Function|object[]} symbols Notebook symbols. @param {object[]} connections SQL connections.
+ * @param {Function} onComplete Kernel completion. @param {Function} onColumns Live schema lookup.
+ * @returns {Function} CodeMirror completion source.
+ */
+function completionSource(type, datasets, symbols = [], connections = [], onComplete = null, onColumns = null) {
   return context => {
+    const line = context.state.doc.lineAt(context.pos);
+    const column = type === 'python' && onColumns && /(?:^|[^\w.])([A-Za-z_]\w*)\[\s*(["'])([^"'\\]*)$/.exec(
+      context.state.sliceDoc(line.from, context.pos));
+    if (column) {
+      const [, variable, quote, prefix] = column;
+      const next = context.state.sliceDoc(context.pos, context.pos + 1);
+      if (next && next !== quote && next !== ']' && context.pos !== line.to) return null;
+      return onColumns(variable).then(columns => ({
+        from: context.pos - prefix.length,
+        options: columns.map(({name,dtype}) => {
+          let apply = JSON.stringify(name).slice(1,-1);
+          if (quote === "'") apply = apply.replace(/'/g, "\\'");
+          return {label:name, type:'property', detail:dtype, apply:apply + (next === quote ? '' : quote)};
+        }),
+      })).catch(() => null);
+    }
     const word = context.matchBefore(/[\w.]*/);
     if (!context.explicit && (!word || word.from === word.to)) return null;
     const datasetOptions = datasets.flatMap(dataset => [
@@ -110,7 +146,7 @@ function hoverFor(datasets, symbols = [], connections = [], onInspect = null, so
     const name = view.state.sliceDoc(word.from, word.to);
     const dataset = datasets.find(item => item.name === name);
     const column = datasets.flatMap(item => (item.columns || []).map(value => ({ dataset: item, column: value }))).find(item => item.column.name === name);
-    const pythonDoc = type === 'python' ? pythonSourceHelp(view.state.doc.toString(), word.to, sourceContext()) : '';
+    const pythonDoc = type === 'python' ? pythonSourceHelp(view.state.doc.toString(), word.to, sourceContext()) || PYTHON_HOVERS[name] : '';
     const liveSymbols = typeof symbols === 'function' ? symbols() : symbols;
     const symbol = liveSymbols.find(item => item.name === name);
     const connection = connections.find(item => item.name === name);
@@ -131,9 +167,6 @@ function hoverFor(datasets, symbols = [], connections = [], onInspect = null, so
         } else if (column) {
           const title = document.createElement('strong'); title.textContent = column.column.name; dom.append(title);
           const detail = document.createElement('span'); detail.textContent = `${column.dataset.name} · ${column.column.type || 'column'}`; dom.append(detail);
-        } else if (pythonDoc) {
-          const title = document.createElement('strong'); title.textContent = name; dom.append(title);
-          const detail = document.createElement('span'); detail.textContent = pythonDoc; dom.append(detail);
         } else if (symbol) {
           const title = document.createElement('strong'); title.textContent = symbol.name; dom.append(title);
           const detail = document.createElement('span'); detail.textContent = symbol.detail || 'Defined in a previous cell'; dom.append(detail);
@@ -156,15 +189,17 @@ function languageFor(type) {
   return python();
 }
 
-export function mount({ id, parent, source, type, datasets, symbols = [], connections = [], sourceContext = () => [], onChange, onRun, onRunAndAdvance, onInspect = null, onComplete = null }) {
+export function mount({ id, parent, source, type, datasets, symbols = [], connections = [], onChange, onRun, onRunAndAdvance, onInspect = null, onComplete = null, onColumns = null, onNavigate = null, sourceContext = () => [] }) {
   const language = languageFor(type);
   const view = new EditorView({
     state: EditorState.create({
       doc: source,
       extensions: [
         history(), language, notebookLightTheme, syntaxHighlighting(defaultHighlightStyle, { fallback: true }), bracketMatching(), indentOnInput(), closeBrackets(), reviewDiffField,
-        autocompletion({ override: [completionSource(type, datasets, symbols, connections, onComplete)], activateOnTyping: true, activateOnTypingDelay: 120 }), hoverFor(datasets, symbols, connections, onInspect, sourceContext, type),
+        autocompletion({ override: [completionSource(type, datasets, symbols, connections, onComplete, onColumns)], activateOnTyping: true, activateOnTypingDelay: 120 }), hoverFor(datasets, symbols, connections, onInspect, sourceContext, type),
         keymap.of([
+          { key: 'F12', run: () => { onNavigate?.('definition'); return Boolean(onNavigate); } },
+          { key: 'Shift-F12', run: () => { onNavigate?.('references'); return Boolean(onNavigate); } },
           { key: 'Ctrl-Space', run: startCompletion },
           { key: 'Alt-/', run: startCompletion },
           { key: 'Tab', run: completeWithTab },
@@ -185,19 +220,13 @@ export function mount({ id, parent, source, type, datasets, symbols = [], connec
 
 export function setDiagnostic(id, diagnostic) {
   const view = editors.get(id); if (!view) return;
-  // Do not dispatch an empty lint update. With the bundled editor this is not
-  // needed to clear a new editor and, on DSS's browser runtime, dispatching it
-  // can abort the entire render loop after the first native notebook cell.
   const all = Array.isArray(diagnostic) ? diagnostic : diagnostic ? [diagnostic] : [];
   const diagnostics = all.map(item => {
-    const line = Math.min(Math.max(item.line || 1, 1), view.state.doc.lines);
-    const lineInfo = view.state.doc.line(line);
-    const from = Math.min(lineInfo.from + Math.max((item.column || 1) - 1, 0), lineInfo.to);
-    // Parser errors identify a position but not a token length. Make the
-    // malformed remainder of that line visibly actionable; symbol warnings
-    // continue to use their explicit word length.
-    const length = item.length || Math.max(1, lineInfo.to - from);
-    return { from, to: Math.min(from + Math.max(length, 1), lineInfo.to || view.state.doc.length), severity: item.severity || 'error', message: item.message || 'Diagnostic' };
+    const from = documentPosition(view.state.doc, item.line, item.column);
+    const to = item.endLine
+      ? documentPosition(view.state.doc,item.endLine,item.endColumn)
+      : Math.min(from + (item.length || 1), view.state.doc.length);
+    return {from, to:Math.max(from,to), severity:item.severity || 'error', message:item.message || 'Diagnostic'};
   });
   // `setDiagnostics` returns a transaction specification, not a StateEffect.
   // Dispatching it as an effect aborts CodeMirror's render loop after the
@@ -227,4 +256,38 @@ export function focus(id, preventScroll = false) {
 export function destroyAll() {
   editors.forEach(view => view.destroy());
   editors.clear();
+}
+
+
+/** Convert Python character coordinates into a CodeMirror offset.
+ * @param {object} doc CodeMirror document. @param {number} row One-based line.
+ * @param {number} column One-based code point. @returns {number} UTF-16 offset.
+ */
+function documentPosition(doc,row=1,column=1) {
+  const line = doc.line(Math.min(doc.lines, Math.max(1,row)));
+  return line.from + Array.from(line.text).slice(0,Math.max(0,column-1)).join('').length;
+}
+
+/** Read the symbol under the current selection. @param {string} id Cell ID.
+ * @returns {object|null} Name and one-based coordinates.
+ */
+export function cursorSymbol(id) {
+  const {state} = editors.get(id) || {};
+  if (!state) return null;
+  const word = state.wordAt(state.selection.main.head);
+  if (!word) return null;
+  const line = state.doc.lineAt(word.from);
+  return {name:state.sliceDoc(word.from,word.to), line:line.number,
+    column:Array.from(state.sliceDoc(line.from,word.from)).length+1};
+}
+
+/** Focus a source location. @param {string} id Cell ID. @param {number} row Line.
+ * @param {number} column Character column. @returns {void} Moves the editor cursor.
+ */
+export function jumpToLine(id,row,column) {
+  const view = editors.get(id);
+  if (!view) return;
+  const anchor = documentPosition(view.state.doc,row,column);
+  view.dispatch({selection:{anchor}, scrollIntoView:true});
+  view.focus();
 }

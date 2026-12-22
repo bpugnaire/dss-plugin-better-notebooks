@@ -4,7 +4,7 @@
   "scripts": {
     "build:webapp": "esbuild webapps/better-notebooks/app-runtime.js --bundle --format=iife --minify --target=es2020 --outfile=webapps/better-notebooks/app.js",
     "build:editor": "pnpm run build:webapp",
-    "test:smoke": "node tests/webapp-smoke.mjs && node tests/recovery-drafts.test.mjs && node tests/markdown-sections.test.mjs && node tests/markdown-renderer.test.mjs",
+    "test:smoke": "node tests/sprint.test.mjs && node tests/sprint2.test.mjs && node tests/sprint3.test.mjs && node tests/sprint4.test.mjs && node tests/sprint5.test.mjs && node tests/webapp-smoke.mjs && node tests/recovery-drafts.test.mjs && node tests/markdown-sections.test.mjs && node tests/markdown-renderer.test.mjs && node tests/notebook-architecture.test.mjs && node tests/output-renderer.test.mjs && python3 tests/backend-services.test.py",
     "test": "node tests/run-tests.mjs",
     "test:browser": "playwright test --config tests/playwright.config.mjs",
     "test:reliability": "node --test tests/reliability.test.mjs"

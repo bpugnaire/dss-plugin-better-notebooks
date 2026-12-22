@@ -9,7 +9,7 @@ async function setup(page, { recovery=false, legacy=false, storageError=false } 
   await page.route('**/backend/**',async route=>{
     const path=new URL(route.request().url()).pathname.slice('/backend/'.length); const method=route.request().method(); let result;
     if(path==='project-context') result={project:{key:'P',name:'Test project'},datasets:[],connections:[]};
-    else if(path==='notebooks'&&method==='GET') result={notebooks:[...documents.keys()].map(name=>({name,kernelSpec:{name:'python3'},language:'PYTHON'}))};
+    else if(path==='notebooks'&&method==='GET') result={viewer:'viewer',projectKey:'P',notebooks:[...documents.keys()].map(name=>({name,kernelSpec:{name:'python3'},language:'PYTHON'}))};
     else if(path==='python-runtimes') result={runtimes:[{id:'dss_builtin',label:'Python',kernelSpec:{name:'python3',language:'python',display_name:'Python'}}]};
     else if(path==='llm-models') result={models:[]};
     else if(path==='python-check') result={valid:true};
@@ -35,7 +35,7 @@ async function setup(page, { recovery=false, legacy=false, storageError=false } 
     document.cookie='_xsrf=test; path=/';
     window.dataiku={getWebAppConfig:()=>({}),getWebAppBackendUrl:path=>`/backend${path}`};
     if(recovery&&!sessionStorage.getItem('seeded')) {
-      const key=legacy?'better-notebooks-draft-A':'better-notebooks:draft:P:%2Fbackend%2F:A';
+      const key=legacy?'better-notebooks-draft-A':JSON.stringify(['better-notebooks',['P','viewer','/backend/'],'draft-A']);
       localStorage.setItem(key,JSON.stringify({savedAt:Date.now(),cells:[{id:'cell-A',type:'python',source:'recovered = 42',dssCell:{id:'cell-A',cell_type:'code',metadata:{},outputs:[],execution_count:null}}]}));sessionStorage.setItem('seeded','true');
     }
     if(storageError) Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable');}});
@@ -83,9 +83,9 @@ test('a stopped kernel reconnects automatically without replaying the running ce
   await expect.poll(()=>page.evaluate(()=>window.fakeSockets.some(socket=>socket.current))).toBeTruthy();
   native=null;
   await page.evaluate(()=>window.fakeSockets.find(socket=>socket.current).close());
-  await expect(page.locator('#kernel-status')).toHaveText('● Connected — kernel restarted',{timeout:10000});
+  await expect(page.locator('#kernel-status')).toHaveText('● Connected · kernel restarted',{timeout:10000});
   await expect(page.locator('#kernel-status')).toHaveAttribute('title',/variables were reset/);
-  await expect(page.locator('#cells .cell').first()).toHaveAttribute('data-execution-status','uncertain');
+  await expect(page.locator('#cells .cell').first()).toHaveAttribute('data-execution-status','unknown');
   expect(created).toBe(2);
   expect(await page.evaluate(()=>window.kernelRequests.filter(({message})=>message.header.msg_type==='execute_request'&&!message.content.silent).length)).toBe(1);
 });
@@ -115,8 +115,8 @@ test('recovery waits for user choice and survives reloading the page',async({pag
   const {writes}=await setup(page,{recovery:true});await expect(page.locator('#recovery-modal')).toBeVisible();await page.waitForTimeout(800);expect(writes).toEqual([]);await page.reload();await expect(page.locator('#recovery-modal')).toBeVisible();
   await page.locator('#restore-recovery-draft').click();await expect(editor(page)).toContainText('recovered = 42');await expect.poll(()=>writes.length).toBe(1);
 });
-test('legacy recovery drafts remain available after successful migration',async({page})=>{
-  await setup(page,{recovery:true,legacy:true});await expect(page.locator('#recovery-modal')).toBeVisible();await page.locator('#restore-recovery-draft').click();await expect(page.locator('#saved-state')).toContainText('Saved to DSS');expect(await page.evaluate(()=>localStorage.getItem('better-notebooks-draft-A'))).not.toBeNull();
+test('legacy drafts remain stored outside the authenticated recovery scope',async({page})=>{
+  await setup(page,{recovery:true,legacy:true});await expect(page.locator('#recovery-modal')).toBeHidden();expect(await page.evaluate(()=>localStorage.getItem('better-notebooks-draft-A'))).not.toBeNull();
 });
 test('storage failures display a warning and allow native editing/saving',async({page})=>{
   const {documents}=await setup(page,{storageError:true});await expect(page.locator('#storage-warning')).toBeVisible();await editor(page).fill('still_saved = 1');await expect.poll(()=>documents.get('A').notebook.cells[0].source.join('')).toBe('still_saved = 1');

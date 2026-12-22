@@ -60,10 +60,14 @@ class ReliabilityTests(unittest.TestCase):
     def setUp(self):
         self.project = Project()
         self.app = Flask(__name__)
-        api = types.SimpleNamespace(get_default_project=lambda: self.project, list_code_envs=lambda: [])
+        auth = {'authIdentifier': 'test-viewer'}
+        api = types.SimpleNamespace(get_default_project=lambda: self.project, list_code_envs=lambda: [],
+                                    get_project=lambda key: self.project, get_auth_info=lambda: auth,
+                                    get_auth_info_from_browser_headers=lambda headers: auth)
         dataiku = types.ModuleType('dataiku')
         dataiku.api_client = lambda: api
         sys.modules['dataiku'] = dataiku
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'webapps/better-notebooks'))
         self.backend = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'webapps/better-notebooks/backend.py'), init_globals={'app': self.app})
         self.client = self.app.test_client()
 
