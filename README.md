@@ -39,6 +39,12 @@ pnpm install
 pnpm run build:webapp
 ```
 
+## Package for installation
+
+Run `pnpm run build:webapp`, then `python3 scripts/package_plugin.py`. Upload
+the versioned ZIP from `release/` to DSS. The archive includes `python-lib/`,
+which the Flask backend loads through DSS during startup.
+
 ## Install in a Dataiku development instance
 
 1. Create or open a development plugin and copy this repository into it.

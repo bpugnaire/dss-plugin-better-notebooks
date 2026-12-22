@@ -3,8 +3,8 @@ import unittest
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).parents[1] / "webapps" / "better-notebooks"))
-from backend_services import cell_symbols, NotebookService, NotebookConflict, revision, valid_notebook_name
+sys.path.insert(0, str(Path(__file__).parents[1] / "python-lib"))
+from better_notebooks.backend_services import cell_symbols, NotebookService, NotebookConflict, revision, valid_notebook_name
 
 
 class Content:
@@ -74,7 +74,7 @@ class BackendServicesTest(unittest.TestCase):
 
     def test_symbol_locations(self) -> None:
         """Check exact coordinates and module boundaries. Return None."""
-        from python_tools import symbol_locations
+        from better_notebooks.python_tools import symbol_locations
 
         locations = symbol_locations(
             'import pandas as pd, polars as pl\né = 1; result = pd.DataFrame()\n'

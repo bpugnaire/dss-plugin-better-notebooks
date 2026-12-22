@@ -8,7 +8,10 @@ import re
 
 import dataiku
 from flask import Response, g, jsonify, request, stream_with_context
-from backend_services import cell_symbols, NotebookConflict, revision, NOTEBOOK_NAME_ERROR, NotebookService, valid_notebook_name
+# DSS executes Standard webapp code as a string, outside the plugin directory.
+dataiku.use_plugin_libs("better-notebooks")
+
+from better_notebooks.backend_services import cell_symbols, NOTEBOOK_NAME_ERROR, NotebookService, valid_notebook_name
 
 
 MAX_CHECK_SOURCE_LENGTH = 200_000
@@ -382,7 +385,7 @@ def analyze_cells() -> Union[Response, tuple]:
 @app.route("/handoff/<operation>", methods=["POST"])
 def notebook_handoff(operation: str) -> Union[Response, tuple]:
     """Preview or publish a notebook handoff by operation (str). Return JSON or an error tuple."""
-    from flow_handoff import preview, publish
+    from better_notebooks.flow_handoff import preview, publish
 
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict) or operation not in ("preview", "publish"):
@@ -400,7 +403,7 @@ def notebook_handoff(operation: str) -> Union[Response, tuple]:
 @app.route("/python-tools", methods=["POST"])
 def python_tools() -> Union[Response, tuple]:
     """Return Ruff output or module symbol locations as JSON, or an error response tuple."""
-    from python_tools import run_ruff, symbol_locations
+    from better_notebooks.python_tools import run_ruff, symbol_locations
     from subprocess import TimeoutExpired
 
     payload = request.get_json(silent=True)
