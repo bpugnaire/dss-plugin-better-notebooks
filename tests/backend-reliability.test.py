@@ -67,7 +67,9 @@ class ReliabilityTests(unittest.TestCase):
         dataiku = types.ModuleType('dataiku')
         dataiku.api_client = lambda: api
         sys.modules['dataiku'] = dataiku
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'webapps/better-notebooks'))
+        root = Path(__file__).resolve().parents[1]
+        dataiku.use_plugin_libs = lambda plugin_id: sys.path.append(str(root / 'python-lib'))
+        self.addCleanup(sys.path.remove, str(root / 'python-lib'))
         self.backend = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'webapps/better-notebooks/backend.py'), init_globals={'app': self.app})
         self.client = self.app.test_client()
 

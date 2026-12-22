@@ -13,8 +13,8 @@ import pandas as pd
 from flask import Flask
 
 ROOT = Path(__file__).resolve().parents[1] / "webapps" / "better-notebooks"
-sys.path.insert(0, str(ROOT))
-from backend_services import empty_notebook
+sys.path.insert(0, str(ROOT.parents[1] / "python-lib"))
+from better_notebooks.backend_services import empty_notebook
 
 
 def javascript(source: str) -> str:
@@ -108,7 +108,7 @@ class Integration(unittest.TestCase):
 
     def test_ruff_and_schema(self) -> None:
         """Verify real Ruff diagnostics and a pandas metadata probe. Return None."""
-        from python_tools import run_ruff
+        from better_notebooks.python_tools import run_ruff
 
         self.assertEqual(run_ruff("total=1+2", "format")["source"], "total = 1 + 2\n")
         self.assertEqual(run_ruff("import pandas as pd\ndf.head()", "check")["diagnostics"], [])
@@ -141,7 +141,7 @@ class Integration(unittest.TestCase):
 
     def test_recipe_contract_and_publish(self) -> None:
         """Run generated recipe code with pandas and a fake DSS output, then verify the builder."""
-        from flow_handoff import preview, publish
+        from better_notebooks.flow_handoff import preview, publish
 
         project = Mock()
         project.list_datasets.return_value = [{"name":"source"},{"name":"output"}]
@@ -178,7 +178,7 @@ class Integration(unittest.TestCase):
 
     def test_library_extraction(self) -> None:
         """Verify approved module content and avoid existing artifacts."""
-        from flow_handoff import preview, publish
+        from better_notebooks.flow_handoff import preview, publish
 
         project = Mock()
         folder = project.get_library.return_value.get_folder.return_value

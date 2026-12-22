@@ -57,7 +57,7 @@ without becoming coupled to the whole webapp:
   session service, AI proposal validation and assistant workflow, dataset
   panel, dataframe explorer, notebook navigation, and cell drag controller.
   Features receive callbacks rather than access to global DSS state.
-- `backend_services.py` owns native DSS notebook operations; Flask routes only
+- `python-lib/better_notebooks/backend_services.py` owns native DSS notebook operations; Flask routes only
   parse requests and map service results to responses.
 
 `app-runtime.js` is the composition root. It initializes these services and
