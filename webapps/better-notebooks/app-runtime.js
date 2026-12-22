@@ -1,7 +1,17 @@
+import { createHandoff } from './features/notebooks/handoff.js';
+import { historyFor } from './domain/reproducibility.js';
+import { createCheckpoints } from './features/execution/checkpoints.js';
+import { createValidationDialog } from './features/execution/validation.js';
+import { createVerification, evaluateChecks } from './features/execution/verification.js';
+import { createSymbolNavigation } from './features/cells/symbol-navigation.js';
+import { inspectionExpression, inspectionResult } from './features/execution/inspection.js';
+import { showDebug } from './features/execution/debugging.js';
+import { createDependencyView } from './features/execution/dependency-view.js';
+import { createVariableExplorer } from './features/execution/variable-explorer.js';
 import * as BetterNotebookEditor from './editor.js';
 import { hydrateRichMime, renderRichMime } from './mime-renderers.js';
 import { createNotebookState, recordHistory, resetHistory as resetNotebookHistory, restoreHistory } from './notebook-state.js';
-import { compareCells, loadDraft, removeDraft, saveDraft } from './recovery-drafts.js';
+import { compareCells, loadDraft, removeDraft, restoreDraft, saveDraft } from './recovery-drafts.js';
 import { pythonExport } from './modules/notebook-export.js';
 import { createKernelService } from './features/execution/kernel-service.js';
 import { createDatasetPanel } from './features/datasets/dataset-panel.js';
@@ -25,19 +35,21 @@ import { createAssistantFeature } from './features/ai/assistant-feature.js';
 const webappConfig = typeof dataiku !== 'undefined' && typeof dataiku.getWebAppConfig === 'function'
   ? dataiku.getWebAppConfig() : {};
 const storageNamespace = String(webappConfig.storage_namespace || 'better-notebooks').replace(/[^a-z0-9_-]/gi, '-');
-const storageKey = suffix => `${storageNamespace}-${suffix}`;
+const tabId = crypto.randomUUID();
+let storageScope = tabId;
+const storageKey = suffix => JSON.stringify([storageNamespace, storageScope, suffix]);
 
 let DATASETS = [];
 const projectContext = { name: 'Current project', key: '', isDss: false, error: false, connections: [], sqlConnection: '', managedConnection: 'filesystem_managed' };
 const dss = { enabled: false, loading: false, workspaceLoaded: false, error: false, runtimes: [], activeRuntimeId: 'dss_builtin', kernel: null };
 let lastSuccessfulSaveAt = null;
-let saveFailure = null;
+
 const diagnosticsTimers = new Map();
 let pendingRecovery = null;
 
 const state = createNotebookState({ activeNotebookId: null, folders: [], notebooks: [] });
 const execution = { runningAll: false, stopRequested: false };
-const aiAssistant = { models: [], modelId: String(webappConfig.coding_llm_id || localStorage.getItem(storageKey('coding-llm-id')) || ''), available: false };
+const aiAssistant = { models: [], modelId: String(webappConfig.coding_llm_id || ''), available: false };
 const globalAssistant = { open: false, view: 'list', conversations: [], activeConversationId: '' };
 const cellsEl = document.querySelector('#cells');
 
@@ -63,7 +75,7 @@ function loadGlobalAssistantConversations() {
 function persistGlobalAssistantConversations() {
   localStorage.setItem(storageKey('global-ai-conversations'), JSON.stringify({ conversations: globalAssistant.conversations, activeConversationId: globalAssistant.activeConversationId }));
 }
-Object.assign(globalAssistant, loadGlobalAssistantConversations());
+
 function activeGlobalConversation() { return globalAssistant.conversations.find(conversation => conversation.id === globalAssistant.activeConversationId) || globalAssistant.conversations[0]; }
 
 function activeNotebook() { return state.notebooks.notebooks.find(notebook => notebook.id === state.activeNotebookId); }
@@ -72,6 +84,10 @@ function savedNotebookLayout() {
   catch { return {}; }
 }
 function resetHistory() { resetNotebookHistory(state); }
+/** Load the selected notebook and display any pending save error.
+ * @param {string} id Notebook key.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function switchNotebook(id) {
   const notebook = state.notebooks.notebooks.find(item => item.id === id); if (!notebook || id === state.activeNotebookId) return;
   if (!notebook.loaded) {
@@ -79,28 +95,41 @@ async function switchNotebook(id) {
     try { await loadDssNotebook(notebook); }
     catch (error) { setSavedState('DSS notebook load failed', true); console.warn(error); return; }
   }
-  notebook.open = true; state.activeNotebookId = id; state.notebooks.activeNotebookId = id; state.cells = notebook.cells; state.selected.clear(); state.activeCellId = null; dss.activeRuntimeId = notebook.runtimeId || 'dss_builtin'; resetHistory(); persistNotebooks(); renderWorkspace(); window.scrollTo({ top: 0, behavior: 'instant' });
+  notebook.open = true; state.activeNotebookId = id; state.notebooks.activeNotebookId = id; state.cells = notebook.cells; state.selected.clear(); state.activeCellId = null; dss.activeRuntimeId = notebook.runtimeId || 'dss_builtin'; resetHistory(); persistNotebooks(); renderWorkspace(); setSavedState('Loaded from DSS'); window.scrollTo({ top: 0, behavior: 'instant' });
 }
+/** Store display preferences when storage is available.
+ * @returns {void} Updates editor state.
+ */
 function persistNotebooks() {
   // Native cells are authoritative in DSS. Persist only their local display
   // metadata so reloads retain folders without risking stale notebook content.
   const notebooks = state.notebooks.notebooks.map(nativeDisplayMetadata);
-  localStorage.setItem(storageKey('notebooks'), JSON.stringify({ ...state.notebooks, notebooks }));
+  try { localStorage.setItem(storageKey('notebooks'), JSON.stringify({ ...state.notebooks, notebooks })); } catch {}
 }
 function draftKey(notebook = activeNotebook()) { return storageKey(`draft-${notebook?.id || 'none'}`); }
-function persistDraft(notebook = activeNotebook()) { if (notebook) saveDraft(localStorage, draftKey(notebook), state.cells); }
-function clearDraft(notebook = activeNotebook()) { if (notebook) removeDraft(localStorage, draftKey(notebook)); }
+/** Snapshot recoverable source.
+ * @param {object} notebook Draft owner.
+ * @returns {void} Updates editor state.
+ */
+function persistDraft(notebook = activeNotebook()) { if (notebook) saveDraft(localStorage, draftKey(notebook), notebook.cells, tabId); }
+/** Remove a matching draft.
+ * @param {object} notebook Draft target.
+ * @param {string} owner Originating tab.
+ * @returns {void} Updates editor state.
+ */
+function clearDraft(notebook = activeNotebook(), owner = tabId) { try { if (notebook) removeDraft(localStorage, draftKey(notebook), owner); } catch {} }
+/** Record edits and queue a native save even if recovery storage is full.
+ * @param {boolean} shouldRecordHistory Include an undo step.
+ * @returns {void} Updates editor state.
+ */
 function save(shouldRecordHistory = true) {
   const notebook = activeNotebook();
   if (!notebook) return;
   notebook.cells = state.cells; notebook.updatedAt = Date.now(); state.notebooks.activeNotebookId = state.activeNotebookId;
-  persistDraft(notebook);
-  if (shouldRecordHistory) {
-    const snapshot = JSON.stringify(state.cells);
-    if (state.history[state.historyIndex] !== snapshot) {
-      recordHistory(state);
-    }
-  }
+  dependencies.update(notebook);
+  try { persistDraft(notebook); }
+  catch (error) { console.warn('Local recovery unavailable. Continuing with DSS save.', error); }
+  if (shouldRecordHistory) recordHistory(state);
   if (!dss.workspaceLoaded) {
     setSavedState('Waiting for the DSS notebook to load before saving…');
   } else queueDssSave(notebook);
@@ -124,20 +153,29 @@ const dssRequest = (...args) => dssClient.request(...args);
 const dssStreamRequest = (...args) => dssClient.stream(...args);
 const jupyterClient = createJupyterClient({});
 const jupyterRequest = (...args) => jupyterClient.request(...args);
+/** Display the current kernel state and clear disconnected previews.
+ * @param {string} label Display text.
+ * @param {string} state Connection state.
+ * @returns {void} Updates editor state.
+ */
 function setKernelStatus(label, state = 'idle') {
   const pill = document.querySelector('#kernel-status');
   if (!pill) return;
   pill.textContent = `● ${label}`;
   pill.dataset.state = state;
+  if (!dss.kernel) explorer.reset();
 }
 const kernelService = createKernelService({
   dss, projectContext, loadProjectContext, flushDssSave, setKernelStatus, jupyterClient,
-  onInterrupted: () => {
-    state.cells.filter(cell => executionState(cell).status === 'running').forEach(cell => {
-      cell.running = false;
-      setExecution(cell, { status: 'interrupted', finishedAt: Date.now(), durationMs: Date.now() - (executionState(cell).startedAt || Date.now()) });
-    });
-    save(); renderCells();
+});
+const explorer = createVariableExplorer({
+  dss, activeNotebook, kernelService, openValidation: frame => validationDialog(frame),
+  /** Insert a reviewed view after its active cell. @param {string} source Generated Python.
+   * @returns {void} Adds an unexecuted cell.
+   */
+  insertPython(source) {
+    const anchor = getCell(state.activeCellId) || state.cells.at(-1);
+    insertAfter(anchor?.id, { ...newCell(), source });
   },
 });
 const connectDssKernel = (...args) => kernelService.connect(...args);
@@ -145,14 +183,25 @@ const executeInDssKernel = (...args) => kernelService.execute(...args);
 const inspectInDssKernel = (...args) => kernelService.inspect(...args);
 const completeInDssKernel = (...args) => kernelService.complete(...args);
 const interruptDssExecution = (...args) => kernelService.interrupt(...args);
+/** Show active save errors ahead of other messages.
+ * @param {string} message Status text.
+ * @param {boolean} isError Error styling.
+ * @returns {void} Updates editor state.
+ */
 function setSavedState(message, isError = false) {
   const status = document.querySelector('#saved-state');
-  status.textContent = message;
+  const failure = activeNotebook()?.saveError;
+  status.textContent = failure ? failure.message : message;
+  isError ||= Boolean(failure);
   status.classList.toggle('error', isError);
-  document.querySelector('#retry-save')?.classList.toggle('hidden', !isError);
+  document.querySelector('#retry-save')?.classList.toggle('hidden', !failure);
 }
+/** Show the last confirmed save time.
+ * @param {string} message Confirmation text.
+ * @returns {void} Updates editor state.
+ */
 function markSaveSuccessful(message = 'Saved to DSS') {
-  lastSuccessfulSaveAt = Date.now(); saveFailure = null;
+  lastSuccessfulSaveAt = Date.now();
   setSavedState(saveStatus(message, lastSuccessfulSaveAt));
 }
 function executionState(cell) {
@@ -174,8 +223,16 @@ function timeAgo(timestamp) {
   if (minutes < 60) return `Ran ${minutes}m ago`;
   return `Ran ${new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 }
+/** Describe execution and result freshness.
+ * @param {object} cell Editor cell.
+ * @returns {string} Display label.
+ */
 function executionLabel(cell) {
   const detail = executionState(cell);
+  if (detail.status === 'modified') return 'Modified · run to update';
+  if (detail.status === 'connection-changed') return 'SQL connection changed · run to update';
+  if (detail.status === 'previous') return 'Previous session';
+  if (detail.status === 'unknown') return 'Completion unknown';
   if (detail.status === 'never') return '';
   if (detail.status === 'queued') return 'Queued';
   if (detail.status === 'running') return `Running · started ${new Date(detail.startedAt || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
@@ -197,28 +254,76 @@ function dssDocumentFor(notebook) {
   return documentFromNotebook(notebook, dss.runtimes.find(item => item.id === notebook.runtimeId));
 }
 const saveCoordinator = createSaveCoordinator({
+  /** Persist against the last server revision. @param {object} notebook Notebook model.
+   * @returns {Promise<void>} Advances the revision after a confirmed write.
+   */
   write: async notebook => {
     const payload = await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`, {
-      method: 'PUT', body: JSON.stringify({ notebook: dssDocumentFor(notebook) }),
+      method: 'PUT', body: JSON.stringify({ notebook: dssDocumentFor(notebook), revision: notebook.revision }),
     });
+    if (!payload.revision || !Array.isArray(payload.notebook?.cells)) throw new Error('DSS did not confirm the save. Retry to verify.');
+    notebook.revision = payload.revision;
     notebook.dssContent = payload.notebook;
   },
-  onSaved: notebook => { clearDraft(notebook); markSaveSuccessful(); },
-  onError: (_notebook, error) => { saveFailure = error; setSavedState('Save failed — retry', true); console.warn(error); },
+  /** Acknowledge the latest edit. @param {object} notebook Saved notebook.
+   * @returns {void} Clears only this notebook's pending state.
+   */
+  onSaved: notebook => {
+    notebook.unsaved = false;
+    clearDraft(notebook);
+    notebook.saveError = null;
+    if (activeNotebook() === notebook) markSaveSuccessful();
+  },
+  /** Keep failures attached to their notebook. @param {object} notebook Save target.
+   * @param {Error} error Failed request. @returns {void} Updates active status.
+   */
+  onError: (notebook, error) => {
+    notebook.saveError = error;
+    if (activeNotebook() === notebook) setSavedState(error.message, true);
+  },
 });
-function queueDssSave(notebook) { setSavedState('Saving to DSS…'); saveCoordinator.changed(notebook); }
+window.addEventListener('beforeunload', event => {
+  if (state.notebooks.notebooks.some(notebook => notebook.unsaved || notebook.saveError)) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
+/** Mark edits pending and schedule a write.
+ * @param {object} notebook Save target.
+ * @returns {void} Updates editor state.
+ */
+function queueDssSave(notebook) { notebook.unsaved = true; setSavedState('Saving to DSS…'); saveCoordinator.changed(notebook); }
 async function flushDssSave(notebook) { setSavedState('Saving to DSS…'); await saveCoordinator.flush(notebook); }
 async function saveDssNotebook(notebook) { setSavedState('Saving to DSS…'); await saveCoordinator.saveNow(notebook); }
+const linting = new WeakSet();
+let lintQueue = Promise.resolve();
+
+/** Schedule a Ruff check. @param {object} cell Python cell. @returns {void} Queues diagnostics. */
 function queuePythonCheck(cell) {
-  if (!dss.enabled || cell.type !== 'python') return;
+  const notebook = activeNotebook();
+  if (!dss.enabled || cell.type !== 'python' || cell.lint?.source === cell.source || linting.has(cell)) return;
+  const source = cell.source;
   clearTimeout(diagnosticsTimers.get(cell.id));
-  diagnosticsTimers.set(cell.id, setTimeout(async () => {
-    try {
-      const result = await dssRequest('python-check', { method: 'POST', body: JSON.stringify({ source: cell.source }) });
-      cell.diagnostic = result.valid ? null : result;
-    } catch (error) { cell.diagnostic = { message: 'Syntax check unavailable' }; }
-    BetterNotebookEditor.setDiagnostic(cell.id, [...(cell.diagnostic ? [cell.diagnostic] : []), ...staticDiagnostics(cell.id)]);
-  }, 500));
+  linting.add(cell);
+  diagnosticsTimers.set(cell.id,setTimeout(() => {
+    diagnosticsTimers.delete(cell.id);
+    lintQueue = lintQueue.then(async () => {
+      try {
+        if (notebook !== activeNotebook() || getCell(cell.id) !== cell || cell.source !== source) return;
+        let diagnostics;
+        try {
+          const reply = await dssRequest('python-tools',{method:'POST',body:JSON.stringify({action:'check',source})});
+          diagnostics = reply.diagnostics || [];
+        } catch { diagnostics = [{severity:'info',message:'Ruff check unavailable in this webapp.'}]; }
+        if (cell.source !== source) return;
+        cell.lint = {source,diagnostics};
+        if (notebook === activeNotebook() && getCell(cell.id) === cell) BetterNotebookEditor.setDiagnostic(cell.id,diagnostics);
+      } finally {
+        linting.delete(cell);
+        if (cell.source !== source && notebook === activeNotebook() && getCell(cell.id) === cell) queuePythonCheck(cell);
+      }
+    });
+  },350));
 }
 function cellsFromDss(raw) { return cellsFromDocument(raw); }
 function runtimeIdFor(kernelSpec) {
@@ -269,24 +374,40 @@ function renderRuntimeSelector() {
   selector.innerHTML = runtimes.map(runtime => `<option value="${escapeHTML(runtime.id)}">${escapeHTML(runtime.label)}</option>`).join('');
   selector.value = runtimes.some(runtime => runtime.id === dss.activeRuntimeId) ? dss.activeRuntimeId : 'dss_builtin';
 }
+/** Load the native revision and any recovery draft.
+ * @param {object} notebook Notebook model.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function loadDssNotebook(notebook) {
   const payload = await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`);
+  notebook.revision = payload.revision;
   notebook.dssContent = payload.notebook;
   notebook.cells = cellsFromDss(payload.notebook);
   notebook.loaded = true;
   notebook.language = 'PYTHON';
   notebook.runtimeId = runtimeIdFor(payload.notebook.metadata?.kernelspec);
-  const draft = loadDraft(localStorage, draftKey(notebook));
-  if (draft?.cells?.length) showRecoveryChoice(notebook, draft, notebook.cells);
+  let draft;
+  try { draft = loadDraft(localStorage, draftKey(notebook)); } catch {}
+
+  if (draft?.cells) showRecoveryChoice(notebook, draft, notebook.cells);
 }
+/** Compare a scoped draft with DSS.
+ * @param {object} notebook Notebook model.
+ * @param {object} draft Saved edits.
+ * @param {object[]} dssCells Native cells.
+ * @returns {void} Updates editor state.
+ */
 function showRecoveryChoice(notebook, draft, dssCells) {
   const changes = compareCells(draft.cells, dssCells);
-  if (!changes.length) { clearDraft(notebook); return; }
+  if (!changes.length) { clearDraft(notebook, draft.owner); return; }
   pendingRecovery = { notebook, draft, dssCells, changes };
   document.querySelector('#recovery-summary').textContent = `A local draft saved ${new Date(draft.savedAt).toLocaleString()} differs from the current DSS notebook (${changes.length} changed cell${changes.length === 1 ? '' : 's'}).`;
   document.querySelector('#recovery-diff-list').innerHTML = changes.map(change => `<li>${escapeHTML(change.summary)}</li>`).join('');
   document.querySelector('#recovery-modal').classList.remove('hidden');
 }
+/** Initialize storage only after DSS identifies the viewer.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function loadDssWorkspace() {
   if (!isDssWebappRuntime()) return;
   dss.loading = true; dss.error = false;
@@ -294,6 +415,12 @@ async function loadDssWorkspace() {
     const [notebookPayload, runtimePayload] = await Promise.all([
       dssRequest('notebooks'), dssRequest('python-runtimes'),
     ]);
+    if (!notebookPayload.viewer || !notebookPayload.projectKey) throw new Error('DSS viewer unavailable. Reload the plugin backend.');
+    storageScope = [notebookPayload.projectKey, notebookPayload.viewer, new URL(dssBackendBridge()('/'), location.href).pathname];
+    Object.assign(globalAssistant, loadGlobalAssistantConversations());
+    try { aiAssistant.modelId ||= localStorage.getItem(storageKey('coding-llm-id')) || ''; } catch {}
+    bindPanelLayout({ storageKey });
+    loadAiModels();
     dss.enabled = true;
     dss.runtimes = runtimePayload.runtimes || [];
     await resolveDssRuntimeKernelSpecs();
@@ -319,7 +446,7 @@ async function loadDssWorkspace() {
   } catch (error) {
     dss.loading = false; dss.enabled = false; dss.workspaceLoaded = false; dss.error = true;
     console.warn('Better Notebooks could not load native DSS notebooks.', error);
-    setSavedState('DSS notebook load failed', true);
+    setSavedState(error.message || 'DSS notebook load failed', true);
     renderWorkspace();
   }
 }
@@ -388,72 +515,90 @@ function symbolsBefore(cellId) {
   });
   return [...symbols.values()].sort((left, right) => left.name.localeCompare(right.name));
 }
-function pythonCodeOnly(source) {
-  const characters = [...source];
-  const isIdentifier = value => /[A-Za-z0-9_]/.test(value || '');
-  const escapedAt = index => {
-    let slashes = 0; for (let cursor = index - 1; cursor >= 0 && source[cursor] === '\\'; cursor -= 1) slashes += 1;
-    return slashes % 2 === 1;
-  };
-  for (let index = 0; index < characters.length;) {
-    const character = source[index];
-    if (character === '#') {
-      while (index < characters.length && source[index] !== '\n') { characters[index] = ' '; index += 1; }
-      continue;
-    }
-    if (character !== '"' && character !== "'") { index += 1; continue; }
-    // Remove f/r/b/u prefixes too: otherwise `f"…"` leaves a phantom `f`
-    // identifier after the literal itself is stripped.
-    let prefixStart = index;
-    while (prefixStart > 0 && /[fFrRbBuU]/.test(source[prefixStart - 1])) prefixStart -= 1;
-    if (prefixStart < index && (prefixStart === 0 || !isIdentifier(source[prefixStart - 1]))) {
-      for (let cursor = prefixStart; cursor < index; cursor += 1) characters[cursor] = ' ';
-    }
-    const delimiter = source.slice(index, index + 3) === character.repeat(3) ? character.repeat(3) : character;
-    for (let cursor = 0; cursor < delimiter.length; cursor += 1) characters[index + cursor] = ' ';
-    index += delimiter.length;
-    while (index < characters.length) {
-      if (source.slice(index, index + delimiter.length) === delimiter && !escapedAt(index)) {
-        for (let cursor = 0; cursor < delimiter.length; cursor += 1) characters[index + cursor] = ' ';
-        index += delimiter.length; break;
-      }
-      characters[index] = source[index] === '\n' ? '\n' : ' '; index += 1;
-    }
+/** Preview Ruff output. @param {object} cell Active cell. @returns {Promise<void>} Opens preview. */
+async function formatPython(cell) {
+  const notebook = activeNotebook(), source = cell.source;
+  const current = () => notebook === activeNotebook() && getCell(cell.id)?.source === source && getCell(cell.id)?.type === 'python';
+  try {
+    const reply = await dssRequest('python-tools',{method:'POST',body:JSON.stringify({action:'format',source})});
+    if (!current()) return;
+    if (reply.source === source) { setSavedState('Ruff found no formatting changes'); return; }
+    if (typeof reply.source !== 'string') throw new Error('Ruff did not return formatted code.');
+    const dialog = document.querySelector('#format-dialog');
+    dialog.querySelector('#format-before').textContent = source;
+    dialog.querySelector('#format-after').textContent = reply.source;
+    dialog.querySelector('#format-apply').onclick = () => {
+      dialog.close();
+      if (!current()) return;
+      updateCell(cell.id,{source:reply.source});
+      renderCells();
+      focusCell(cell.id);
+    };
+    if (!dialog.open) dialog.showModal();
+  } catch (error) {
+    if (current()) setSavedState(error.message,true);
   }
-  return characters.join('');
 }
-function staticDiagnostics(cellId) {
-  const cell = getCell(cellId); if (!cell || cell.type !== 'python') return [];
-  const known = new Set(symbolsBefore(cellId).map(item => item.name));
-  const builtin = new Set(['True', 'False', 'None', 'print', 'len', 'range', 'list', 'dict', 'set', 'str', 'int', 'float', 'sum', 'min', 'max', 'enumerate', 'zip']);
-  const declared = new Set(); const findings = [];
-  pythonCodeOnly(cell.source).split('\n').forEach((line, index) => {
-    const assignment = line.match(/^\s*([A-Za-z_]\w*)\s*=/); if (assignment) declared.add(assignment[1]);
-    const imported = line.match(/^\s*import\s+([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?/); if (imported) declared.add(imported[2] || imported[1]);
-    const fromImport = line.match(/^\s*from\s+\S+\s+import\s+(.+)/); if (fromImport) fromImport[1].split(',').forEach(name => declared.add(name.trim().split(/\s+as\s+/).pop()));
-    const functionDef = line.match(/^\s*(?:def|class)\s+([A-Za-z_]\w*)/); if (functionDef) declared.add(functionDef[1]);
-    const words = line.match(/\b[A-Za-z_]\w*\b/g) || [];
-    words.forEach(word => {
-      if (known.has(word) || declared.has(word) || builtin.has(word) || /^(import|from|as|def|class|return|for|in|if|else|elif|while|and|or|not|is|with|try|except|pass|lambda|yield|await|async)$/i.test(word)) return;
-      if (/^[A-Z]/.test(word) || line.includes(`.${word}`)) return;
-      if (!findings.some(item => item.line === index + 1 && item.message.includes(word))) findings.push({ line: index + 1, column: line.indexOf(word) + 1, length: word.length, severity: 'warning', message: `“${word}” is not defined in an earlier cell` });
-    });
-  });
-  return findings.slice(0, 6);
+
+const schemaCache = new WeakMap();
+
+/** Get a live schema. @param {object} notebook Active notebook. @param {string} name Python variable.
+ * @returns {Promise<object[]>} Column labels and types.
+ */
+async function columnCompletions(notebook,name) {
+  const kernel = dss.kernel;
+  if (!kernel || kernel.notebookId !== notebook?.id || execution.busy) return [];
+  let cache = schemaCache.get(kernel);
+  if (!cache) { cache = new Map(); schemaCache.set(kernel,cache); }
+  const cached = cache.get(name);
+  if (cached && Date.now() - cached.at < 3000) return cached.result;
+  if (cache.size >= 32) cache.clear();
+  const result = kernelService.execute(notebook,'',null,{
+    silent:true,session:kernel,timeout:2500,
+    expressions:{inspector:inspectionExpression(name,0,0,false,true)},
+  }).then(reply => kernel === dss.kernel && notebook === activeNotebook() && schemaCache.get(kernel) === cache
+    ? inspectionResult(reply).columns || [] : []).catch(() => []);
+  cache.set(name,{at:Date.now(),result});
+  return result;
 }
-function formatCellSource(cell) {
-  if (cell.type === 'sql') return cell.source.replace(/\s+/g, ' ').replace(/\b(select|from|where|group by|order by|limit|join|left join|inner join)\b/gi, value => value.toUpperCase()).replace(/\s+(FROM|WHERE|GROUP BY|ORDER BY|LIMIT|JOIN|LEFT JOIN|INNER JOIN)\s+/g, '\n$1 ');
-  if (cell.type === 'python') return cell.source.split('\n').map(line => line.replace(/\s+$/g, '').replace(/^\t+/g, tabs => '  '.repeat(tabs.length))).join('\n').replace(/\n{3,}/g, '\n\n');
-  return cell.source;
+
+const debugRuns = new WeakMap();
+
+/** Open a traceback. @param {object} cell Error cell. @param {number} index Output index.
+ * @returns {void} Shows frames and available source links.
+ */
+function debugOutput(cell,index) {
+  const error = cell.output?.outputs?.[index];
+  if (error?.output_type !== 'error') return;
+  const run = debugRuns.get(cell);
+  showDebug(error, frame => {
+    if (cell.type === 'python' && frame.order === cell.dssCell?.execution_count && frame.order != null) return cell.id;
+    if (!run || run.kernel !== dss.kernel) return null;
+    return state.cells.find(item => {
+      const saved = debugRuns.get(item);
+      return saved?.kernel === run.kernel && saved.source === item.source && saved.order === frame.order &&
+        frame.order <= run.order && item.type === 'python';
+    })?.id;
+  },revealCell);
+}
+/** Preserve the existing SQL formatting command. @param {object} cell SQL cell.
+ * @returns {string} Formatted query.
+ */
+function formatSql(cell) {
+  return cell.source.replace(/\s+/g, ' ').replace(/\b(select|from|where|group by|order by|limit|join|left join|inner join)\b/gi, value => value.toUpperCase()).replace(/\s+(FROM|WHERE|GROUP BY|ORDER BY|LIMIT|JOIN|LEFT JOIN|INNER JOIN)\s+/g, '\n$1 ');
 }
 function notebookDocument() { return dssDocumentFor(activeNotebook()); }
 function downloadNotebook(extension, contents, mime) {
   const anchor = document.createElement('a'); anchor.href = URL.createObjectURL(new Blob([contents], { type: mime })); anchor.download = `${activeNotebook().name.replace(/[^\w.-]+/g, '_')}.${extension}`; anchor.click(); setTimeout(() => URL.revokeObjectURL(anchor.href), 0);
 }
+/** Download the selected representation.
+ * @param {string} kind File format.
+ * @returns {void} Updates editor state.
+ */
 function exportNotebook(kind) {
   if (kind === 'ipynb') return downloadNotebook('ipynb', JSON.stringify(notebookDocument(), null, 2), 'application/x-ipynb+json');
-  const python = pythonExport(state.cells);
-  downloadNotebook('py', python, 'text/x-python');
+  try { downloadNotebook('py', pythonExport(state.cells, projectContext.sqlConnection), 'text/x-python'); }
+  catch (error) { setSavedState(error.message, true); }
 }
 
 const datasetPanel = createDatasetPanel({ state, projectContext, getDatasets: () => DATASETS,
@@ -510,13 +655,84 @@ function refreshExecutionTimestamps() {
 }
 function markdownMarkup(source) { return renderMarkdown(source); }
 function autoHeight(textarea) { textarea.style.height = 'auto'; textarea.style.height = `${Math.max(60, textarea.scrollHeight)}px`; }
+const navigateSymbol = createSymbolNavigation({
+  activeNotebook,cursorSymbol:BetterNotebookEditor.cursorSymbol,request:dssRequest,revealCell,setSavedState,
+});
 const cellView = createCellView({
   state, getActiveNotebook: activeNotebook, getDatasets: () => DATASETS, getConnections: () => projectContext.connections, getProposal: stagedProposal,
   executionState, executionLabel, executionIcon, aiHelpMarkup, markdownMarkup, outputMarkup, escapeHTML,
   minimalReplacementEdit, stagedEditControlsMarkup, inlineProposalMarkup, symbolsBefore, updateCell, runCell,
-  runAndAdvance, inspectInDssKernel, completeInDssKernel, staticDiagnostics, renderToolbar, renderOutline, renderCellMinimap,
+  runAndAdvance, inspectInDssKernel, completeInDssKernel, columnCompletions, navigateSymbol, renderToolbar, renderOutline, renderCellMinimap,
 });
-const renderCells = () => cellView.render();
+const dependencies = createDependencyView({
+  activeNotebook, request:dssRequest, revealCell, runCell, setSavedState, sqlConnection: () => projectContext.sqlConnection,
+});
+/** Render cells and cached dependency badges. @returns {void} Updates the editor. */
+const renderCells = () => {
+  cellView.render();
+  dependencies.paint();
+  for (const cell of state.cells) queuePythonCheck(cell);
+};
+/** Save notebook history with the ordinary DSS revision check.
+ * @param {object} notebook Notebook. @param {object} history Updated metadata.
+ * @returns {Promise<boolean>} True after DSS confirms the write.
+ */
+async function persistHistory(notebook,history) {
+  notebook.historyData = history;
+  notebook.unsaved = true;
+  await saveDssNotebook(notebook);
+  return true;
+}
+
+/** Check the interactive kernel without writing output to the notebook.
+ * @param {object} notebook Notebook. @param {object[]} checks Configured checks.
+ * @returns {Promise<object[]>} Check results.
+ */
+async function runLiveChecks(notebook,checks) {
+  const kernel = dss.kernel;
+  if (!kernel || kernel.notebookId !== notebook.id) throw new Error('Run the DataFrame cells first.');
+  if (execution.busy || execution.runningAll) throw new Error('Wait for the running cells first.');
+  execution.busy = true;
+  try { return await evaluateChecks({notebook,kernel,service:kernelService},checks,() => dss.kernel !== kernel); }
+  finally { execution.busy = false; }
+}
+
+const busyRunning = () => execution.busy || execution.runningAll;
+const validationDialog = createValidationDialog({activeNotebook,historyFor,persist:persistHistory,runLive:runLiveChecks});
+const verification = createVerification({
+  activeNotebook, connection:() => projectContext.sqlConnection, service:kernelService,
+  persist:persistHistory, isBusy:busyRunning,
+});
+const handoff = createHandoff({
+  activeNotebook,selected:() => state.selected,datasets:() => DATASETS,request:dssRequest,
+  /** Check a live DataFrame without running the recipe. @param {object} notebook Notebook.
+   * @param {string} expression Output schema check. @returns {Promise<object>} Validation result.
+   */
+  async validate(notebook,expression) {
+    const kernel = dss.kernel;
+    if (!kernel || kernel.notebookId !== notebook.id) throw new Error('Run the output DataFrame cell first.');
+    if (busyRunning()) throw new Error('Wait for interactive execution to finish.');
+    const reply = await kernelService.execute(notebook,'',null,{
+      session:kernel,silent:true,timeout:30000,expressions:{inspector:expression},
+    });
+    if (kernel !== dss.kernel || notebook !== activeNotebook()) throw new Error('The active kernel changed.');
+    return inspectionResult(reply);
+  },
+});
+const checkpoints = createCheckpoints({
+  activeNotebook,persist:persistHistory,isBusy:busyRunning,
+  /** Replace the current source, keeping an undo step. @param {object[]} cells Restored cells.
+   * @returns {void} Updates the editor and schedules save.
+   */
+  restore(cells) {
+    recordHistory(state);
+    state.cells = cells;
+    state.selected.clear();
+    state.activeCellId = null;
+    save();
+    renderCells();
+  },
+});
 function renderToolbar() {
   const toolbar = document.querySelector('#batch-toolbar'); const count = state.selected.size;
   toolbar.classList.toggle('hidden', count === 0); document.querySelector('#selection-count').textContent = `${count} cell${count === 1 ? '' : 's'} selected`;
@@ -533,7 +749,12 @@ const notebookNavigation = createNotebookNavigation({ state, dss, activeNotebook
   flushDssSave, setSavedState, dssRequest, cellsFromDss, runtimeIdFor, saveCoordinator });
 const { renderNotebookNavigation } = notebookNavigation;
 notebookNavigation.bindEvents();
+/** Synchronize active notebook views.
+ * @returns {void} Updates editor state.
+ */
 function renderWorkspace() {
+  explorer.sync();
+  dependencies.update(activeNotebook(), true);
   renderProjectContext(); renderSqlConnectionSelector(); renderDatasets();
   const hasNotebook = Boolean(activeNotebook());
   for (const selector of ['#rename-notebook-button', '#copy-notebook-button', '#delete-notebook-button', '#new-folder-button', '#global-ai-button', '#notebook-download', '#notebook-actions', '#restart-kernel-button', '#executor-selector']) {
@@ -555,7 +776,33 @@ function renderWorkspace() {
   renderNotebookNavigation(); renderLinkedDatasets(); renderCells(); renderExecutionControls();
 }
 window.setInterval(refreshExecutionTimestamps, 5000);
-function updateCell(id, patch) { state.cells = NotebookCommands.updateCell(state.cells, id, patch); const cell = getCell(id); if (!cell) return; save(); queuePythonCheck(cell); renderOutline(); renderLinkedDatasets(); }
+/** Apply edits and clear obsolete results without remounting the editor.
+ * @param {string} id Cell key.
+ * @param {object} patch Changed fields.
+ * @returns {void} Updates editor state.
+ */
+function updateCell(id, patch) {
+  state.cells = NotebookCommands.updateCell(state.cells, id, patch);
+  const cell = getCell(id);
+  if (!cell) return;
+  if (cell.execution?.status === 'modified') {
+    const node = document.querySelector(`[data-id="${id}"]`);
+    if (node) {
+      node.dataset.executionStatus = 'modified';
+      const meta = node.querySelector('.execution-meta-top');
+      meta.className = 'execution-meta-top neutral';
+      meta.dataset.executionStatus = 'modified';
+      meta.textContent = executionLabel(cell);
+      node.querySelector('.cell-output').replaceChildren();
+      updateRenderedRunState(cell);
+    }
+    renderCellMinimap();
+  }
+  if (cell.lint?.source !== cell.source) queueMicrotask(() => {
+    if (getCell(id) === cell && cell.lint?.source !== cell.source) BetterNotebookEditor.setDiagnostic(id,[]);
+  });
+  save(); queuePythonCheck(cell); renderOutline(); renderLinkedDatasets();
+}
 function insertAfter(id, cell = newCell()) { state.cells = NotebookCommands.insertCells(state.cells, cellIndex(id) + 1, [cell]); save(); renderCells(); focusCell(cell.id); }
 function focusCell(id, preventScroll = false) {
   requestAnimationFrame(() => {
@@ -567,29 +814,61 @@ function focusCell(id, preventScroll = false) {
   });
 }
 function setActiveCell(id) { state.activeCellId = id; document.querySelectorAll('.cell.active').forEach(cell => cell.classList.remove('active')); document.querySelector(`[data-id="${id}"]`)?.classList.add('active'); }
+/** Execute only against the captured notebook and source revision.
+ * @param {string} id Cell identifier. @returns {Promise<boolean>} True on confirmed success.
+ */
 async function runCell(id) {
+  if (execution.busy) { setSavedState('Wait for the running cell or interrupt it.'); return false; }
+  const owner = activeNotebook();
   const cell = getCell(id); if (!cell) return;
   if (dss.loading || !dss.workspaceLoaded) { setSavedState('Waiting for the native DSS notebook to finish loading…'); return false; }
   state.activeCellId = id;
   const startedAt = Date.now(); const started = performance.now();
   const order = nextExecutionOrder();
+  if (cell.type === 'raw') return true;
   if (cell.type === 'markdown') { cell.markdownEditing = false; setExecution(cell, { status: 'succeeded', order, startedAt, finishedAt: Date.now(), durationMs: 0 }); cell.meta = ''; save(); renderCells(); return true; }
-  setExecution(cell, { status: 'running', order, startedAt, finishedAt: null, durationMs: null }); cell.meta = ''; cell.running = true; renderCells();
+  execution.busy = true;
+  const original = cell.source;
+  const connection = projectContext.sqlConnection;
+  /** @returns {boolean} Whether the result still belongs to this editor revision. */
+  const current = () => owner.cells.includes(cell) && cell.running && cell.source === original;
+  NotebookCommands.invalidate(cell);
+  setExecution(cell, { status: 'running', order, startedAt });
+  cell.running = true;
+  renderCells();
   try {
-    const source = cell.type === 'sql' ? sqlExecutionSource(cell.source) : cell.source;
-    const result = await executeInDssKernel(activeNotebook(), source, outputs => {
-      cell.output = { outputs: [...outputs] }; updateRenderedCellOutput(cell);
+    const source = cell.type === 'sql' ? sqlExecutionSource(original) : original;
+    if (dss.kernel) schemaCache.delete(dss.kernel);
+    const result = await executeInDssKernel(owner, source, outputs => {
+      if (!current()) return;
+      cell.output = { outputs: [...outputs] };
+      if (activeNotebook() === owner) updateRenderedCellOutput(cell);
     });
+    if (!current()) return false;
+    debugRuns.set(cell,{kernel:dss.kernel,order:result.executionCount,source:original});
     cell.output = { outputs: result.outputs };
-    cell.dssCell = { ...(cell.dssCell || {}), outputs: result.outputs, execution_count: result.executionCount };
-    const failed = result.outputs.some(output => output.output_type === 'error');
-    cell.running = false;
-    setExecution(cell, { status: failed ? 'failed' : 'succeeded', order: result.executionCount || order, startedAt, finishedAt: Date.now(), durationMs: performance.now() - started });
-    cell.meta = ''; save(); renderCells(); setSavedState(failed ? 'Execution failed' : 'Executed in DSS', failed); return !failed;
+    cell.dssCell = { ...cell.dssCell, outputs: result.outputs, execution_count: result.executionCount };
+    const error = result.outputs.find(output => output.output_type === 'error');
+    const changed = cell.type === 'sql' && connection !== projectContext.sqlConnection;
+    const status = error?.ename === 'KeyboardInterrupt' ? 'interrupted' : error ? 'failed' : changed ? 'connection-changed' : 'succeeded';
+    setExecution(cell, { status, order: result.executionCount ?? order, runId: crypto.randomUUID() });
+    return !error && !changed && activeNotebook() === owner;
   } catch (error) {
-    cell.running = false; cell.output = { outputs: [{ output_type: 'error', ename: 'DSS execution error', evalue: error.message, traceback: [] }] };
-    setExecution(cell, { status: 'failed', order, startedAt, finishedAt: Date.now(), durationMs: performance.now() - started });
-    save(); renderCells(); setSavedState(`Execution failed: ${error.message}`, true); console.warn(error); return false;
+    if (!current()) return false;
+    cell.output = { outputs: [{ output_type: 'error', ename: 'Execution', evalue: error.message, traceback: [] }] };
+    cell.dssCell = { ...cell.dssCell, outputs: cell.output.outputs };
+    setExecution(cell, { status: error.message.includes('may still be running') ? 'unknown' : 'failed' });
+    return false;
+  } finally {
+    execution.busy = false;
+    if (current()) {
+      cell.running = false;
+      setExecution(cell, { finishedAt: Date.now(), durationMs: performance.now() - started });
+      if (activeNotebook() === owner) { save(); renderCells(); }
+      else if (state.notebooks.notebooks.includes(owner)) { owner.unsaved = true; saveCoordinator.changed(owner); }
+      dependencies.update(owner, true);
+    }
+    if (activeNotebook() === owner && !execution.runningAll && cell.execution?.status !== 'unknown') explorer.refresh();
   }
 }
 async function runAndAdvance(id) {
@@ -621,19 +900,44 @@ function toggleSection(id, collapsed = null) {
   save(false);
   renderCells();
 }
+/** Retain historical output without implying it exists in the new kernel.
+ * @param {object} notebook Notebook whose kernel changed. @returns {void} Updates result badges.
+ */
+function markPreviousSession(notebook) {
+  for (const cell of notebook.cells) {
+    if (cell.execution?.status === 'succeeded') setExecution(cell, { status:'previous' });
+  }
+  if (notebook === activeNotebook()) renderCells();
+}
+/** Restart the captured kernel. @returns {Promise<void>} Updates its notebook on success. */
 async function restartKernel() {
-  if (!dss.kernel) { setSavedState('Kernel will start when you run a cell'); return; }
-  try { await jupyterRequest(`api/kernels/${encodeURIComponent(dss.kernel.kernelId)}/restart`, { method: 'POST', body: '{}' }); dss.kernel.socket.close(); dss.kernel = null; setKernelStatus('Restarted', 'idle'); setSavedState('Kernel restarted'); }
+  if (dss.kernel?.notebookId !== activeNotebook()?.id || !dss.kernel) { setSavedState('Kernel will start when you run a cell'); return; }
+  const kernel = dss.kernel;
+  const notebook = activeNotebook();
+  try {
+    await jupyterRequest(`api/kernels/${encodeURIComponent(kernel.kernelId)}/restart`, { method: 'POST', body: '{}' });
+    kernel.socket.close();
+    if (dss.kernel === kernel) { dss.kernel = null; setKernelStatus('Restarted', 'idle'); }
+    markPreviousSession(notebook);
+    if (activeNotebook() === notebook) setSavedState('Kernel restarted');
+  }
   catch (error) { setSavedState(`Kernel restart failed: ${error.message}`, true); }
 }
+/** Save the new environment before reconnecting.
+ * @param {object} notebook Target notebook.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function restartKernelWithRuntime(notebook) {
+  await saveDssNotebook(notebook);
+  markPreviousSession(notebook);
+  explorer.reset();
   const previousKernel = dss.kernel;
   setKernelStatus('Starting…', 'busy');
   if (previousKernel?.socket) previousKernel.socket.close();
   dss.kernel = null;
   // A Jupyter restart retains the old kernelspec. Close the existing DSS
   // session and create a fresh one so the selected code environment is real.
-  if (previousKernel?.dssSessionId) {
+  if (previousKernel?.notebookId === notebook.id && previousKernel.dssSessionId) {
     try { await jupyterRequest(`api/sessions/${encodeURIComponent(previousKernel.dssSessionId)}`, { method: 'DELETE' }); }
     catch (error) { console.warn('Could not close the previous kernel session.', error); }
   }
@@ -678,7 +982,7 @@ cellsEl.addEventListener('click', event => {
   if (event.target.closest('[data-toggle-section]')) { toggleSection(id); return; }
   if (event.target.closest('.run-cell')) {
     const current = getCell(id);
-    if (current.running) interruptDssExecution().catch(error => setSavedState(`Interrupt failed: ${error.message}`, true));
+    if (current.running && dss.kernel?.notebookId === activeNotebook()?.id) interruptDssExecution().catch(error => setSavedState(`Interrupt failed: ${error.message}`, true));
     else runCell(id);
   }
   if (event.target.closest('.delete-cell')) { state.selected = new Set([id]); deleteSelected(); }
@@ -691,7 +995,18 @@ cellsEl.addEventListener('click', event => {
   if (action === 'run-above') runRelative(id, 'above');
   if (action === 'run-below') runRelative(id, 'below');
   if (action === 'clear-output') clearCellOutput(id);
-  if (action === 'format') { const target = getCell(id); target.source = formatCellSource(target); save(); renderCells(); focusCell(id, true); }
+  if (action === 'format') {
+    const target = getCell(id);
+    if (target.type === 'python') formatPython(target);
+    else if (target.type === 'sql') {
+      updateCell(id,{source:formatSql(target)});
+      renderCells();
+      focusCell(id,true);
+    }
+  }
+  if (action === 'definition' || action === 'references') navigateSymbol(id,action);
+  const debug = event.target.closest('[data-debug-error]');
+  if (debug) debugOutput(getCell(id),Number(debug.dataset.debugError));
   if (event.target.closest('.cell-type-selector')) {
     const typeMenu = cell.querySelector('.cell-type');
     const shouldOpen = !typeMenu.classList.contains('open');
@@ -700,7 +1015,7 @@ cellsEl.addEventListener('click', event => {
     cell.classList.toggle('cell-menu-open', shouldOpen);
   }
   const typeOption = event.target.closest('[data-cell-type]');
-  if (typeOption) { const target = getCell(id); target.type = typeOption.dataset.cellType; target.markdownEditing = target.type === 'markdown'; target.output = ''; target.meta = ''; save(); queuePythonCheck(target); renderCells(); focusCell(id, true); }
+  if (typeOption) { const target = getCell(id); target.type = typeOption.dataset.cellType; target.markdownEditing = target.type === 'markdown'; NotebookCommands.invalidate(target); save(); queuePythonCheck(target); renderCells(); focusCell(id, true); }
   if (event.target.closest('.markdown-render')) { const target = getCell(id); target.markdownEditing = true; save(false); renderCells(); focusCell(id, true); return; }
 });
 document.addEventListener('click', event => {
@@ -724,22 +1039,19 @@ function renderExecutionControls() {
   document.querySelector('#stop-run-all').classList.toggle('hidden', !execution.runningAll);
 }
 document.querySelector('#run-all').addEventListener('click', async () => {
-  if (execution.runningAll) return;
+  if (execution.runningAll || execution.busy) return;
+  const owner = activeNotebook();
   execution.runningAll = true; execution.stopRequested = false; renderExecutionControls();
-  state.cells.filter(cell => cell.type !== 'markdown').forEach(cell => setExecution(cell, { status: 'queued', startedAt: null, finishedAt: null, durationMs: null }));
+
   renderCells();
   let ran = 0;
   for (const cell of state.cells) {
-    if (execution.stopRequested) {
-      if (executionState(cell).status === 'queued') setExecution(cell, { status: 'never' });
-      break;
-    }
+    if (owner !== activeNotebook() || execution.stopRequested) break;
     const succeeded = await runCell(cell.id); ran += 1;
-    if (!succeeded) { setSavedState(`Run all stopped after cell ${ran} because it failed`, true); break; }
+    if (!succeeded) { if (owner === activeNotebook()) setSavedState(`Run all stopped at cell ${ran}`, true); break; }
   }
   if (execution.stopRequested) setSavedState(`Run all stopped after ${ran} cell${ran === 1 ? '' : 's'}`);
-  state.cells.filter(cell => executionState(cell).status === 'queued').forEach(cell => setExecution(cell, { status: 'never' }));
-  execution.runningAll = false; save(); renderCells(); renderExecutionControls();
+  execution.runningAll = false; renderCells(); renderExecutionControls(); explorer.refresh();
 });
 document.querySelector('#stop-run-all').addEventListener('click', () => { execution.stopRequested = true; setSavedState('Stopping after the current cell…'); });
 document.querySelector('#notebook-download')?.addEventListener('click', () => {
@@ -751,13 +1063,27 @@ document.querySelector('#notebook-actions')?.addEventListener('click', () => {
   document.querySelector('#notebook-download-menu')?.classList.add('hidden');
 });
 document.querySelector('#restart-kernel-button')?.addEventListener('click', () => restartKernel());
+/** Process a notebook menu command.
+ * @param {Event} event Menu selection.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function handleNotebookMenuAction(event) {
   const action = event.target.dataset.notebookAction; if (!action) return;
   document.querySelector('#notebook-download-menu')?.classList.add('hidden');
   document.querySelector('#notebook-actions-menu')?.classList.add('hidden');
   if (action === 'export-ipynb') exportNotebook('ipynb');
   if (action === 'export-py') exportNotebook('py');
-  if (action === 'copy-python') { await navigator.clipboard?.writeText(state.cells.filter(cell => cell.type !== 'markdown').map(cell => cell.source).join('\n\n# %%\n\n')); setSavedState('Python cells copied'); }
+  if (action === 'copy-python') {
+    try {
+      await navigator.clipboard.writeText(pythonExport(state.cells, projectContext.sqlConnection));
+      setSavedState('Python cells copied');
+    } catch (error) { setSavedState(error.message, true); }
+  }
+  if (action === 'flow-recipe') handoff('recipe');
+  if (action === 'library-module') handoff('library');
+  if (action === 'verify') verification.open();
+  if (action === 'validation') validationDialog();
+  if (action === 'checkpoints') checkpoints();
   if (action === 'clear-outputs') { state.cells.forEach(cell => { cell.output = ''; cell.meta = ''; cell.execution = { status: 'never', order: null, startedAt: null, finishedAt: null, durationMs: null }; cell.dssCell = { ...(cell.dssCell || {}), outputs: [], execution_count: null }; }); save(); renderCells(); }
   if (action === 'restart-kernel') restartKernel();
   if (action === 'collapse-all') { const sections = sectionModel(state.cells); state.cells.filter(cell => sections.sections.get(cell.id)?.collapsedCount).forEach(cell => { cell.collapsed = true; state.collapsedHeadings.add(cell.id); }); save(false); renderCells(); }
@@ -774,7 +1100,7 @@ document.querySelector('#refresh-datasets')?.addEventListener('click', loadProje
 document.querySelector('#retry-save')?.addEventListener('click', async () => {
   if (!activeNotebook()) return;
   try { await flushDssSave(activeNotebook()); }
-  catch (error) { saveFailure = error; setSavedState('Save failed — retry', true); }
+  catch (error) { setSavedState('Save failed — retry', true); }
 });
 document.querySelector('#executor-selector').addEventListener('change', async event => {
   const requestedRuntime = event.target.value;
@@ -782,6 +1108,7 @@ document.querySelector('#executor-selector').addEventListener('change', async ev
   const previousRuntime = notebook?.runtimeId || dss.activeRuntimeId;
   if (requestedRuntime === previousRuntime) return;
   if (!dss.enabled || !notebook) return;
+  if (execution.busy) { event.target.value = previousRuntime; setSavedState('Finish the running cell before switching environments.'); return; }
   const requestedLabel = dss.runtimes.find(runtime => runtime.id === requestedRuntime)?.label || requestedRuntime;
   if (!window.confirm(`Switch to ${requestedLabel}? This restarts the Python kernel and clears all variables and in-memory outputs.`)) {
     event.target.value = previousRuntime;
@@ -798,7 +1125,7 @@ document.querySelector('#executor-selector').addEventListener('change', async ev
     // connectDssKernel persists the requested kernelspec before creating its
     // session. Restore the previous one too, otherwise every later load would
     // retry the failed runtime even though the selector shows the old value.
-    try { await flushDssSave(notebook); }
+    try { await saveDssNotebook(notebook); }
     catch (rollbackError) { console.warn('Could not restore the previous runtime after a failed switch.', rollbackError); }
     setKernelStatus('Runtime switch failed', 'error');
     setSavedState(`Runtime switch failed: ${error.message}`, true); console.warn(error);
@@ -807,6 +1134,11 @@ document.querySelector('#executor-selector').addEventListener('change', async ev
 assistantFeature.bindEvents();
 document.querySelector('#sql-executor-selector').addEventListener('change', event => {
   projectContext.sqlConnection = event.target.value;
+  for (const cell of state.cells) {
+    if (cell.type === 'sql' && cell.execution?.status === 'succeeded') setExecution(cell, {status:'connection-changed'});
+  }
+  dependencies.update(activeNotebook(),true);
+  renderCells();
   if (projectContext.sqlConnection) projectContext.managedConnection = projectContext.sqlConnection;
   setSavedState(projectContext.sqlConnection ? `SQL connection: ${projectContext.sqlConnection}` : 'No SQL connection selected');
 });
@@ -815,7 +1147,7 @@ document.querySelector('#dataset-inspector')?.addEventListener('click', event =>
   const python = event.target.closest('[data-insert-dataset]'); if (python) { const dataset = DATASETS.find(item => item.name === python.dataset.insertDataset); if (dataset) insertDatasetCell(dataset); return; }
   const sql = event.target.closest('[data-insert-dataset-sql]'); if (sql) { const dataset = DATASETS.find(item => item.name === sql.dataset.insertDatasetSql); if (dataset) insertDatasetCell(dataset, 'sql'); }
 });
-bindPanelLayout({ storageKey });
+
 document.querySelector('#outline-toggle').addEventListener('click', () => document.querySelector('.sidebar').classList.toggle('outline-collapsed'));
 document.querySelector('#outline-list').addEventListener('click', event => {
   const collapsed = event.target.closest('[data-collapse-heading]');
@@ -825,7 +1157,11 @@ document.querySelector('#outline-list').addEventListener('click', event => {
 document.querySelector('#dismiss-notice').addEventListener('click', event => event.target.closest('.notice').remove());
 createDataframeExplorer({ cellsEl, dss, projectContext, getCell, escapeHTML, setSavedState,
   dssRequest, newCell, insertAfter, loadProjectContext }).bindEvents();
-function revealCell(id) {
+/** Reveal a cell or source position, expanding folded sections.
+ * @param {string} id Cell ID. @param {number} line Source line. @param {number} column Source column.
+ * @returns {void} Scrolls to the target.
+ */
+function revealCell(id,line,column) {
   const cell = getCell(id); if (!cell) return;
   const sections = sectionModel(state.cells);
   let expanded = false;
@@ -837,6 +1173,7 @@ function revealCell(id) {
   if (expanded) { save(false); renderCells(); }
   const scroll = () => {
     setActiveCell(id);
+    if (line) BetterNotebookEditor.jumpToLine(id,line,column);
     document.querySelector(`[data-id="${id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
   requestAnimationFrame(() => window.setTimeout(scroll, expanded ? 35 : 0));
@@ -876,29 +1213,39 @@ document.querySelector('#close-settings').addEventListener('click', closeSetting
 document.querySelector('#done-settings').addEventListener('click', closeSettings);
 settingsModal.addEventListener('click', event => { if (event.target === settingsModal) closeSettings(); });
 document.querySelector('#restore-recovery-draft')?.addEventListener('click', () => {
-  if (!pendingRecovery) return;
-  pendingRecovery.notebook.cells = pendingRecovery.draft.cells; state.cells = pendingRecovery.draft.cells;
+  if (!pendingRecovery || pendingRecovery.notebook !== activeNotebook()) return;
+  state.cells = restoreDraft(pendingRecovery.draft.cells, pendingRecovery.dssCells);
+  recordHistory(state);
   document.querySelector('#recovery-modal')?.classList.add('hidden'); setSavedState('Recovery draft restored — saving to DSS…'); save(false); renderWorkspace(); pendingRecovery = null;
 });
 document.querySelector('#use-dss-version')?.addEventListener('click', () => {
   if (!pendingRecovery) return;
-  clearDraft(pendingRecovery.notebook); document.querySelector('#recovery-modal')?.classList.add('hidden'); setSavedState('Using current DSS version'); pendingRecovery = null;
+  clearDraft(pendingRecovery.notebook, pendingRecovery.draft.owner); document.querySelector('#recovery-modal')?.classList.add('hidden'); setSavedState('Using current DSS version'); pendingRecovery = null;
 });
 document.addEventListener('keydown', async event => {
   const mod = event.metaKey || event.ctrlKey;
+  if (document.querySelector('dialog[open]') || event.target.closest?.('#variable-pane')) return;
   if (event.key === 'Escape') { clearPointerDrag(); closeCellMenus(); closeSettings(); closeFolderModal(); closeDataframeModal(); return; }
   if (event.shiftKey && event.key === 'Enter' && !event.isComposing) { if (event.target.closest?.('.cm-editor, [data-ai-question], #global-ai-input')) return; event.preventDefault(); const cell = document.activeElement.closest?.('.cell'); if (cell) await runAndAdvance(cell.dataset.id); return; }
   // A focused CodeMirror editor owns its own undo stack. Let it handle Cmd/Ctrl+Z
   // so the edit is undone in place and the cursor never leaves the cell.
   if (mod && event.key.toLowerCase() === 'z' && event.target.closest?.('.cm-editor')) return;
   if (mod && event.key.toLowerCase() === 'z') { event.preventDefault(); undo(); if (state.activeCellId) focusCell(state.activeCellId, true); return; }
-  if (mod && event.key === 'Enter') { if (event.target.closest?.('.cm-editor')) return; event.preventDefault(); (state.selected.size ? [...state.selected] : [document.activeElement.closest?.('.cell')?.dataset.id]).filter(Boolean).forEach(runCell); }
+  if (mod && event.key === 'Enter') {
+    if (event.target.closest?.('.cm-editor')) return;
+    event.preventDefault();
+    const ids = state.selected.size ? [...state.selected] : [document.activeElement.closest?.('.cell')?.dataset.id];
+    for (const id of ids.filter(Boolean)) if (!await runCell(id)) break;
+  }
   if (mod && event.key.toLowerCase() === 'c' && state.selected.size) { event.preventDefault(); copySelected(); }
   if (mod && event.key.toLowerCase() === 'x' && state.selected.size) { event.preventDefault(); copySelected(true); }
   if (mod && event.key.toLowerCase() === 'v' && state.clipboard.length && !document.activeElement.matches('.code-input')) { event.preventDefault(); pasteCells(); }
   if (event.key === 'Backspace' && state.selected.size && !document.activeElement.matches('.code-input')) { event.preventDefault(); deleteSelected(); }
 });
 
+/** Start notebook and project discovery.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function startDssIntegration() {
   dss.loading = true;
   setSavedState('Connecting to DSS project…');
@@ -910,7 +1257,7 @@ async function startDssIntegration() {
     renderWorkspace();
     return;
   }
-  await Promise.all([loadProjectContext(), loadDssWorkspace(), loadAiModels()]);
+  await Promise.all([loadProjectContext(), loadDssWorkspace()]);
 }
 // Start native discovery before constructing editors. A third-party editor
 // rendering failure must not prevent the DSS project handshake.

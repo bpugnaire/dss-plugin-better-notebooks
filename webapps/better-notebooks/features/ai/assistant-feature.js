@@ -1,3 +1,5 @@
+import { createContextReview } from './context-review.js';
+import { invalidate } from '../../domain/notebook-commands.js';
 import * as BetterNotebookEditor from '../../editor.js';
 import { validatedLineEdits, applyLineEdits, minimalReplacementEdit, sanitizeNotebookProposal } from './proposals.js';
 
@@ -72,6 +74,11 @@ async function askCellAi(id, question, mode = 'rewrite') {
   }
   renderCells();
 }
+/** Apply a reviewed source change only to its base revision.
+ * @param {string} id Cell key.
+ * @param {boolean} accept Accept the edit.
+ * @returns {void} Updates editor state.
+ */
 function resolveCellAiReview(id, accept) {
   const cell = getCell(id); const review = cell?.ai;
   if (!cell || !review?.proposedSource) return;
@@ -80,25 +87,13 @@ function resolveCellAiReview(id, accept) {
     renderCells(); return;
   }
   if (accept) {
-    cell.source = review.proposedSource; cell.output = ''; cell.meta = '';
+    cell.source = review.proposedSource; invalidate(cell);
     cell.ai = { ...review, proposedSource: '', baseSource: '', response: '', error: '' };
     queuePythonCheck(cell); save(); renderOutline(); renderLinkedDatasets();
   } else {
     cell.ai = { ...review, proposedSource: '', baseSource: '', response: '', error: '' };
   }
   renderCells();
-}
-function notebookAssistantSnapshot() {
-  const notebook = activeNotebook();
-  const focused = getCell(state.activeCellId);
-  return {
-    name: notebook.name,
-    language: notebook.language,
-    activeCell: focused ? { id: focused.id, type: focused.type, source: focused.source } : null,
-    selectedCellIds: [...state.selected],
-    datasets: getDatasets().map(dataset => ({ name: dataset.name, columns: (dataset.columns || []).map(column => column.name) })),
-    cells: state.cells.map(cell => ({ id: cell.id, type: cell.type, source: cell.source })),
-  };
 }
 function stagedProposal() {
   const proposal = activeGlobalConversation()?.proposal;
@@ -108,7 +103,9 @@ function proposalLineCounts(proposal) {
   return (proposal?.changes || []).reduce((counts, change) => {
     const lines = source => String(source || '').split('\n').filter(Boolean).length;
     if (change.op === 'edit_cell') change.edits.forEach(edit => { counts.added += lines(edit.replacement); counts.removed += lines(edit.expected); });
-    if (change.op === 'replace_cell') { counts.added += lines(change.source); counts.removed += lines(change.beforeSource); }
+    if (['replace_cell','delete_cell'].includes(change.op) && getCell(change.cellId)?.source !== change.beforeSource)
+    throw new Error('The cell changed after the proposal was prepared.');
+  if (change.op === 'replace_cell') { counts.added += lines(change.source); counts.removed += lines(change.beforeSource); }
     if (change.op === 'insert_after') counts.added += lines(change.cell.source);
     if (change.op === 'delete_cell') counts.removed += lines(change.beforeSource);
     if (change.op === 'create_notebook') counts.added += change.cells.reduce((sum, cell) => sum + lines(cell.source), 0);
@@ -125,6 +122,8 @@ function proposalDiffMarkup(proposal) {
 }
 function inlineProposalMarkup(change) {
   if (change.op === 'edit_cell') return '';
+  if (['replace_cell','delete_cell'].includes(change.op) && getCell(change.cellId)?.source !== change.beforeSource)
+    throw new Error('The cell changed after the proposal was prepared.');
   if (change.op === 'replace_cell') return `<section class="inline-ai-review replace" data-staged-change="${escapeHTML(change.id)}"><header><span>✦ AI proposed edit</span><span class="staged-kind">${escapeHTML(change.type)}</span><div><button data-staged-action="reject" data-staged-change-id="${escapeHTML(change.id)}">Reject</button><button class="accept" data-staged-action="accept" data-staged-change-id="${escapeHTML(change.id)}">Accept</button></div></header><div class="inline-ai-diff"><pre><del>${escapeHTML(change.beforeSource)}</del><ins>${escapeHTML(change.source)}</ins></pre></div></section>`;
   if (change.op === 'delete_cell') return `<section class="inline-ai-review delete" data-staged-change="${escapeHTML(change.id)}"><header><span>✦ AI proposed deletion</span><div><button data-staged-action="reject" data-staged-change-id="${escapeHTML(change.id)}">Keep cell</button><button class="accept danger" data-staged-action="accept" data-staged-change-id="${escapeHTML(change.id)}">Delete cell</button></div></header><pre><del>${escapeHTML(change.beforeSource)}</del></pre></section>`;
   if (change.op === 'insert_after') return `<section class="inline-ai-review insert" data-staged-change="${escapeHTML(change.id)}"><header><span>✦ AI proposed new ${escapeHTML(change.cell.type)} cell</span><div><button data-staged-action="reject" data-staged-change-id="${escapeHTML(change.id)}">Reject</button><button class="accept" data-staged-action="accept" data-staged-change-id="${escapeHTML(change.id)}">Add cell</button></div></header><pre><ins>${escapeHTML(change.cell.source)}</ins></pre></section>`;
@@ -174,7 +173,22 @@ function renderGlobalAssistant() {
 }
 function openGlobalAssistant() { globalAssistant.open = true; globalAssistant.view = 'list'; renderGlobalAssistant(); }
 function closeGlobalAssistant() { globalAssistant.open = false; renderGlobalAssistant(); }
-async function sendGlobalAssistantQuestion(question) {
+const reviewContext = createContextReview({
+  activeNotebook, datasets:getDatasets,
+  selection:() => new Set(state.selected.size ? state.selected : [state.activeCellId || state.cells[0]?.id]),
+  model:() => ({id:aiAssistant.available ? aiAssistant.modelId : ''}),
+  send:(owner,packet) => {
+    if (!globalAssistant.open) openGlobalAssistant();
+    globalAssistant.view = 'conversation';
+    sendGlobalAssistantQuestion(owner,packet);
+  },
+});
+
+/** Stream a reviewed request. @param {object} notebook Original notebook.
+ * @param {object} packet Reviewed model and context. @returns {Promise<void>} Stages a proposal.
+ */
+async function sendGlobalAssistantQuestion(notebook,packet) {
+  const {question} = packet;
   const conversation = activeGlobalConversation();
   if (!question || conversation.loading) return;
   const userMessage = { role: 'user', content: question };
@@ -184,15 +198,18 @@ async function sendGlobalAssistantQuestion(question) {
   try {
     if (!dss.enabled || !aiAssistant.available) throw new Error('No LLM Mesh coding model is available for this project.');
     let rawProposal = null;
-    const history = conversation.messages.slice(0, -1).filter(message => String(message.content || '').trim()).slice(-12).map(message => ({ role: message.role, content: message.content }));
-    await dssStreamRequest('notebook-assistant/stream', { modelId: aiAssistant.modelId, question, history, notebook: notebookAssistantSnapshot() }, (event, payload) => {
+    await dssStreamRequest('notebook-assistant/stream', packet, (event, payload) => {
       if (event === 'delta') { assistantMessage.content += payload.text || ''; renderGlobalAssistant(); }
       if (event === 'proposal') rawProposal = payload.proposal;
       if (event === 'error') streamError = payload.error || 'Notebook AI did not complete the request.';
     });
     if (streamError) throw new Error(streamError);
     if (!rawProposal) throw new Error('Notebook AI did not return a change proposal.');
-    conversation.proposal = sanitizeNotebookProposal(rawProposal, state.cells, activeNotebook()?.id);
+    if (activeNotebook() !== notebook || packet.notebook.cells.some(cell =>
+      !notebook.cells.some(item => item.id === cell.id && item.source === cell.source && item.type === cell.type))) {
+      throw new Error('The reviewed cells changed while the assistant was responding.');
+    }
+    conversation.proposal = sanitizeNotebookProposal(rawProposal, packet.notebook.cells, notebook.id);
     renderCells();
   } catch (error) {
     assistantMessage.content = `Unable to prepare a proposal: ${error.message}`;
@@ -204,6 +221,10 @@ async function applyGlobalAssistantProposal() {
   const conversation = activeGlobalConversation(); const proposal = stagedProposal(); if (!proposal?.changes?.length) return;
   for (const change of [...proposal.changes]) await applyGlobalAssistantProposalChange(change.id);
 }
+/** Apply one reviewed change and invalidate obsolete results.
+ * @param {string} changeId Staged change key.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function applyGlobalAssistantProposalChange(changeId) {
   const conversation = activeGlobalConversation(); const proposal = stagedProposal();
   const change = proposal?.changes?.find(item => item.id === changeId); if (!change) return;
@@ -212,16 +233,18 @@ async function applyGlobalAssistantProposalChange(changeId) {
     if (cell) {
       const currentEdits = validatedLineEdits(cell.source, change.edits);
       if (currentEdits.length !== change.edits.length) throw new Error('This cell changed after the AI proposal was created. Reject the stale proposal and ask again.');
-      cell.source = applyLineEdits(cell.source, currentEdits); cell.output = ''; cell.meta = ''; queuePythonCheck(cell); save();
+      cell.source = applyLineEdits(cell.source, currentEdits); invalidate(cell); queuePythonCheck(cell); save();
     }
   }
-  if (change.op === 'replace_cell') { const cell = getCell(change.cellId); if (cell) { Object.assign(cell, { type: change.type, source: change.source, output: '', meta: '' }); queuePythonCheck(cell); save(); } }
+  if (['replace_cell','delete_cell'].includes(change.op) && getCell(change.cellId)?.source !== change.beforeSource)
+    throw new Error('The cell changed after the proposal was prepared.');
+  if (change.op === 'replace_cell') { const cell = getCell(change.cellId); if (cell) { Object.assign(cell, { type: change.type, source: change.source }); invalidate(cell); queuePythonCheck(cell); save(); } }
   if (change.op === 'insert_after') { const index = cellIndex(change.cellId); if (index >= 0) { state.cells.splice(index + 1, 0, { ...newCell(change.cell.type), source: change.cell.source }); save(); } }
   if (change.op === 'delete_cell' && state.cells.length > 1) { state.cells = state.cells.filter(cell => cell.id !== change.cellId); save(); }
   if (change.op === 'create_notebook') {
     if (!dss.enabled) throw new Error('DSS is unavailable; the notebook was not created.');
       const payload = await dssRequest('notebooks', { method: 'POST', body: JSON.stringify({ name: change.name, runtimeId: dss.activeRuntimeId }) });
-      const notebook = { id: change.name, name: change.name, language: 'PYTHON', cells: change.cells.map(cell => ({ ...newCell(cell.type), source: cell.source })), open: true, updatedAt: Date.now(), folderId: null, loaded: true, dssContent: payload.notebook, runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec) };
+      const notebook = { id: change.name, name: change.name, language: 'PYTHON', cells: change.cells.map(cell => ({ ...newCell(cell.type), source: cell.source })), open: true, updatedAt: Date.now(), folderId: null, loaded: true, revision: payload.revision, dssContent: payload.notebook, runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec) };
       state.notebooks.notebooks.push(notebook); await saveDssNotebook(notebook);
   }
   proposal.changes = proposal.changes.filter(item => item.id !== changeId);
@@ -235,6 +258,7 @@ function rejectGlobalAssistantProposalChange(changeId) {
   persistGlobalAssistantConversations(); renderCells(); renderGlobalAssistant();
 }
   function bindEvents() {
+document.querySelector('#context-ai-action')?.addEventListener('click', () => reviewContext('', 'flow'));
 document.querySelector('#ai-model-selector')?.addEventListener('change', event => {
   aiAssistant.modelId = event.target.value;
   if (aiAssistant.modelId) localStorage.setItem(storageKey('coding-llm-id'), aiAssistant.modelId);
@@ -253,7 +277,7 @@ document.querySelector('#global-ai-conversation-browser')?.addEventListener('cli
   const conversationButton = event.target.closest('[data-global-ai-conversation]');
   if (conversationButton) { globalAssistant.activeConversationId = conversationButton.dataset.globalAiConversation; globalAssistant.view = 'conversation'; persistGlobalAssistantConversations(); renderCells(); renderGlobalAssistant(); requestAnimationFrame(() => document.querySelector('#global-ai-input')?.focus()); }
 });
-document.querySelector('#global-ai-form')?.addEventListener('submit', event => { event.preventDefault(); const input = document.querySelector('#global-ai-input'); const question = input?.value.trim(); if (!question) return; input.value = ''; sendGlobalAssistantQuestion(question); });
+document.querySelector('#global-ai-form')?.addEventListener('submit', event => { event.preventDefault(); const input = document.querySelector('#global-ai-input'); const question = input?.value.trim(); if (!question) return; reviewContext(question); });
 document.querySelector('#global-ai-input')?.addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
   event.preventDefault();

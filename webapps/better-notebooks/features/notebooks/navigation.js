@@ -19,6 +19,10 @@ function renderNotebookNavigation() {
   dss.activeRuntimeId = notebook.runtimeId || dss.activeRuntimeId;
   renderRuntimeSelector();
 }
+/** Close a tab and activate another notebook.
+ * @param {string} id Notebook key.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function closeNotebook(id) {
   const openNotebooks = state.notebooks.notebooks.filter(item => item.open);
   if (openNotebooks.length === 1) return;
@@ -26,7 +30,6 @@ async function closeNotebook(id) {
   notebook.open = false;
   if (id === state.activeNotebookId) {
     const next = openNotebooks.find(item => item.id !== id);
-    state.activeNotebookId = null;
     await switchNotebook(next.id);
   }
   persistNotebooks(); renderWorkspace();
@@ -35,15 +38,22 @@ function renameActiveNotebook() {
   const notebook = activeNotebook();
   if (notebook) renameRemoteNotebook(notebook);
 }
+/** Rename without changing an unrelated active tab.
+ * @param {object} notebook Target notebook.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function renameRemoteNotebook(notebook) {
   const nextName = window.prompt(`Rename “${notebook.name}”`, notebook.name)?.trim();
   if (!nextName || nextName === notebook.name) return;
+  if (notebook.cells.some(cell => cell.running)) { setSavedState('Finish execution before renaming.'); return; }
   if (!window.confirm(`Rename “${notebook.name}” to “${nextName}”? DSS will copy the notebook, then remove the old notebook and any active session.`)) return;
   try {
     await flushDssSave(notebook);
     setSavedState('Renaming in DSS…');
     const payload = await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}/rename`, { method: 'POST', body: JSON.stringify({ name: nextName }) });
-    notebook.id = payload.name; notebook.name = payload.name; state.activeNotebookId = payload.name; state.notebooks.activeNotebookId = payload.name;
+    const active = notebook === activeNotebook();
+    notebook.id = payload.name; notebook.name = payload.name;
+    if (active) { state.activeNotebookId = payload.name; state.notebooks.activeNotebookId = payload.name; }
     renderWorkspace(); setSavedState('Renamed in DSS');
   } catch (error) { setSavedState(`DSS rename failed: ${error.message}`, true); console.warn(error); }
 }
@@ -58,6 +68,9 @@ function renameFolderInTree(id) {
   const commit = () => { const name = input.value.trim(); if (name) { folder.name = name; persistNotebooks(); } renderNotebookNavigation(); };
   input.addEventListener('blur', commit, { once: true }); input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur(); if (event.key === 'Escape') { input.value = folder.name; input.blur(); } });
 }
+/** Open a native copy with an independent revision.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function copyActiveNotebook() {
   const source = activeNotebook(); if (!source) return;
   const name = window.prompt(`Copy “${source.name}” as`, `Copy of ${source.name}`)?.trim();
@@ -66,16 +79,21 @@ async function copyActiveNotebook() {
     await flushDssSave(source);
     setSavedState('Copying in DSS…');
     const payload = await dssRequest(`notebooks/${encodeURIComponent(source.name)}/copy`, { method: 'POST', body: JSON.stringify({ name }) });
-    const copy = { id: name, name, language: 'PYTHON', cells: cellsFromDss(payload.notebook), open: true, updatedAt: Date.now(), folderId: source.folderId, loaded: true, dssContent: payload.notebook, runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec) };
+    const copy = { id: name, name, language: 'PYTHON', cells: cellsFromDss(payload.notebook), open: true, updatedAt: Date.now(), folderId: source.folderId, loaded: true, revision: payload.revision, dssContent: payload.notebook, runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec) };
     state.notebooks.notebooks.push(copy); await switchNotebook(copy.id); setSavedState('Copied in DSS');
   } catch (error) { setSavedState(`DSS copy failed: ${error.message}`, true); console.warn(error); }
 }
+/** Flush changes before deleting the active notebook.
+ * @returns {Promise<void>} Resolves after processing.
+ */
 async function deleteActiveNotebook() {
   const notebook = activeNotebook(); if (!notebook) return;
+  if (notebook.cells.some(cell => cell.running)) { setSavedState('Finish execution before deleting.'); return; }
   const next = state.notebooks.notebooks.find(item => item.id !== notebook.id);
   if (!next) { setSavedState('Create another notebook before deleting the last open notebook'); return; }
   if (!window.confirm(`Permanently delete native DSS notebook “${notebook.name}”? This also stops active sessions.`)) return;
   try {
+    await flushDssSave(notebook);
     await saveCoordinator.remove(notebook);
     setSavedState('Deleting from DSS…');
     await dssRequest(`notebooks/${encodeURIComponent(notebook.name)}`, { method: 'DELETE' });
@@ -95,7 +113,7 @@ document.querySelector('#new-notebook-button').addEventListener('click', async (
     const payload = await dssRequest('notebooks', { method: 'POST', body: JSON.stringify({ name, runtimeId: dss.activeRuntimeId }) });
     const notebook = {
       id: name, name, language: 'PYTHON', cells: cellsFromDss(payload.notebook), open: true,
-      updatedAt: Date.now(), folderId: null, loaded: true, dssContent: payload.notebook,
+      updatedAt: Date.now(), folderId: null, loaded: true, revision: payload.revision, dssContent: payload.notebook,
       runtimeId: runtimeIdFor(payload.notebook.metadata?.kernelspec),
     };
     state.notebooks.notebooks.push(notebook); state.activeNotebookId = notebook.id; state.cells = notebook.cells;

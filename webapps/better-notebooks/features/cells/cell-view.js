@@ -6,7 +6,7 @@ import { captureScrollPositions as captureRenderScroll, restoreScrollPositions a
 /** Cell-list DOM boundary. Feature behavior is supplied through callbacks. */
 export function createCellView({ state, getActiveNotebook, getDatasets, getConnections, getProposal, executionState, executionLabel, executionIcon,
   aiHelpMarkup, markdownMarkup, outputMarkup, escapeHTML, minimalReplacementEdit, stagedEditControlsMarkup, inlineProposalMarkup,
-  symbolsBefore, updateCell, runCell, runAndAdvance, inspectInDssKernel, completeInDssKernel, staticDiagnostics,
+  symbolsBefore, updateCell, runCell, runAndAdvance, inspectInDssKernel, completeInDssKernel, columnCompletions, navigateSymbol,
   renderToolbar, renderOutline, renderCellMinimap }) {
   const cellsEl = document.querySelector('#cells');
   const template = document.querySelector('#cell-template');
@@ -75,9 +75,11 @@ function renderCells() {
       editorApi.mount({
         id: data.id, parent: editorHost, source: data.source, type: data.type, datasets: getDatasets(), symbols: () => symbolsBefore(data.id), connections: getConnections(),
         onChange: source => updateCell(data.id, { source }), onRun: () => runCell(data.id), onRunAndAdvance: () => runAndAdvance(data.id), onInspect: ({ code, pos }) => inspectInDssKernel(getActiveNotebook(), code, pos), onComplete: ({ code, pos }) => completeInDssKernel(getActiveNotebook(), code, pos),
+        onColumns: name => columnCompletions(getActiveNotebook(),name),
+        onNavigate: data.type === 'python' ? mode => navigateSymbol(data.id,mode) : null,
       });
       editorApi.setReviewEdits(data.id, [...cellChanges.filter(change => change.op === 'edit_cell').flatMap(change => change.edits), ...inCellReviewEdits]);
-      editorApi.setDiagnostic(data.id, [...(data.diagnostic ? [data.diagnostic] : []), ...staticDiagnostics(data.id)]);
+      editorApi.setDiagnostic(data.id, data.lint?.source === data.source ? data.lint.diagnostics : []);
     }
     const gap = document.createElement('div'); gap.className = 'cell-insert-gap'; gap.dataset.dropIndex = String(index + 1); gap.innerHTML = `<div class="insert-menu"><button data-insert-after="${data.id}" data-insert-type="python">+&nbsp; Code Cell</button><button data-insert-after="${data.id}" data-insert-type="markdown">+&nbsp; Markdown Cell</button></div>`; cellsEl.appendChild(gap);
   });

@@ -46,6 +46,7 @@
         <section class="notebook-runbar" aria-label="Notebook execution controls">
           <div class="eyebrow"><span class="notebook-kind">PYTHON NOTEBOOK</span><span class="status-pill" id="kernel-status" data-state="idle">● Idle</span><select class="executor-selector" id="executor-selector" aria-label="Python runtime"><option value="dss_builtin">DSS built-in Python</option></select><select class="executor-selector secondary" id="sql-executor-selector" aria-label="SQL connection"><option value="">SQL connection</option></select></div>
           <div class="head-actions">
+            <button class="button" id="compact-variables" aria-expanded="false">Variables</button>
             <button class="button primary" id="run-all"><span>▶</span> Run all</button>
             <button class="button ghost hidden" id="stop-run-all"><span>■</span> Stop</button>
             <button class="button ghost restart-kernel-button" id="restart-kernel-button" title="Restart kernel" aria-label="Restart kernel"><span class="restart-kernel-icon">⟳</span> Restart</button>
@@ -58,6 +59,12 @@
             </div>
             <button class="button ghost notebook-actions-button" id="notebook-actions" title="Notebook actions" aria-label="Notebook actions">•••</button>
             <div class="notebook-actions-menu hidden" id="notebook-actions-menu" role="menu">
+              <button data-notebook-action="flow-recipe">Create Flow recipe</button>
+              <button data-notebook-action="library-module">Extract library module</button>
+              <button id="context-ai-action" data-notebook-action="context-assist" type="button">Contextual AI review</button>
+              <button data-notebook-action="verify">Verify and compare runs</button>
+              <button data-notebook-action="checkpoints">Named checkpoints</button>
+              <button data-notebook-action="validation">Data validation</button>
               <button data-notebook-action="clear-outputs">Clear all outputs</button>
               <button data-notebook-action="collapse-all">Collapse all sections</button>
               <button data-notebook-action="expand-all">Expand all sections</button>
@@ -98,28 +105,182 @@
 
       <button class="data-panel-toggle" id="data-panel-toggle" title="Hide project datasets" aria-label="Hide project datasets" aria-pressed="false">▱</button>
       <div class="panel-resizer panel-resizer-right" data-panel-resizer="right" role="separator" aria-orientation="vertical" aria-label="Resize project datasets"></div>
-      <aside class="data-panel" aria-label="Project datasets">
+      <aside class="data-panel" aria-label="Project data and kernel variables">
+        <div class="scope-tabs">
+          <button id="show-datasets" aria-pressed="true" aria-controls="dataset-pane">Datasets</button>
+          <button id="show-variables" aria-pressed="false" aria-controls="variable-pane">Variables</button>
+          <button id="close-compact" aria-label="Close side panel">×</button>
+        </div>
+        <section id="variable-pane" class="hidden">
+          <div class="data-panel-title">KERNEL VARIABLES<button id="refresh-variables" class="icon-button small" aria-label="Refresh variables">↻</button></div>
+          <input type="search" id="variable-search" placeholder="Find name or type" aria-label="Find name or type">
+          <p id="variable-status" role="status"></p>
+          <div id="variable-list"></div>
+        </section>
+        <section id="dataset-pane">
         <div class="data-panel-title"><span id="datasets-panel-title">PROJECT DATASETS</span><button class="icon-button small" id="refresh-datasets" aria-label="Refresh project datasets" title="Refresh project datasets">↻</button></div>
         <label class="dataset-search"><span>⌕</span><input id="dataset-search" type="search" placeholder="Search datasets" /></label>
         <div id="dataset-list" class="dataset-list"></div>
-        <div class="dataset-hint"><strong>Tip</strong><span>Click a dataset to add its Dataiku loading snippet to the notebook.</span></div>
+        <div class="dataset-hint"><strong>Tip</strong><span>Select a dataset to preview rows and choose a Python sample.</span></div>
         <section class="dataset-inspector hidden" id="dataset-inspector" aria-live="polite"></section>
         <div class="linked-datasets"><strong>LINKED IN THIS NOTEBOOK</strong><div id="linked-datasets"></div></div>
+        </section>
       </aside>
     </div>
+    <dialog id="handoff-dialog" class="notebook-dialog verification-dialog" aria-labelledby="handoff-title">
+      <header><h2 id="handoff-title"></h2><button class="icon-button" id="handoff-close" aria-label="Close handoff">×</button></header>
+      <p id="handoff-note"></p>
+      <form id="handoff-form">
+        <label>Name <input name="name" required maxlength="80" placeholder="customer_features"></label>
+        <div id="handoff-recipe-fields" class="sample-controls">
+          <label>Flow inputs <select name="inputs" multiple size="4"></select></label>
+          <label>Output dataset <select name="output"></select></label>
+          <label>Output DataFrame <input name="variable" placeholder="features"></label>
+        </div>
+        <fieldset><legend>Python cells in notebook order</legend><div class="handoff-choices" id="handoff-cells"></div></fieldset>
+        <button class="button" type="submit">Preview Python</button>
+      </form>
+      <p role="status" class="report-status"></p><pre tabindex="0"></pre>
+      <footer>
+        <button class="button" id="handoff-check" disabled>Check live output schema</button>
+        <button class="button" id="handoff-copy" disabled>Copy Python</button>
+        <button class="button primary" id="handoff-publish" disabled></button>
+      </footer>
+    </dialog>
+    <dialog id="ai-context-dialog" class="notebook-dialog verification-dialog" aria-labelledby="ai-context-title">
+      <header><h2 id="ai-context-title">Review AI context</h2><form method="dialog"><button class="icon-button" aria-label="Close AI preview">×</button></form></header>
+      <form id="ai-context-form">
+        <div class="sample-controls">
+          <label>Task <select name="task"><option value="custom">Custom question</option><option value="review">Review code</option><option value="debug">Explain failure</option><option value="tests">Suggest validation checks</option><option value="flow">Prepare for Flow</option></select></label>
+          <label>Question <textarea name="question" maxlength="10000" rows="2"></textarea></label>
+        </div>
+        <fieldset><legend>Cells to send</legend><div class="handoff-choices" id="ai-context-cells"></div></fieldset>
+        <fieldset class="ai-context-options"><legend>Optional context</legend>
+          <label><input type="checkbox" name="schema">Linked dataset schemas</label>
+          <label><input type="checkbox" name="errors">Selected error messages</label>
+          <label><input type="checkbox" name="verification">Latest verification summary</label>
+        </fieldset>
+        <p>Review the request below. Source and error messages may contain sensitive information.</p>
+        <pre tabindex="0" aria-label="AI request preview"></pre><p role="status"></p>
+        <footer><button class="button primary" type="submit">Send to LLM Mesh</button></footer>
+      </form>
+    </dialog>
+    <dialog id="checkpoint-dialog" class="notebook-dialog" aria-labelledby="checkpoint-title">
+      <header><h2 id="checkpoint-title">Named checkpoints</h2><form method="dialog"><button class="icon-button" aria-label="Close checkpoints">×</button></form></header>
+      <form id="checkpoint-form"><label>Name <input name="name" required maxlength="80"></label><button class="button primary">Save checkpoint</button></form>
+      <p>Checkpoints save cells and attachments without execution outputs. Older checkpoints expire when storage limits are reached.</p>
+      <label>Compare with <select aria-label="Checkpoint"></select></label>
+      <p role="status"></p><section class="checkpoint-diff"></section>
+      <footer><button class="button" id="checkpoint-restore">Restore all cells</button></footer>
+    </dialog>
+    <dialog id="validation-dialog" class="notebook-dialog" aria-labelledby="check-title">
+      <header><h2 id="check-title">Data validation</h2><form method="dialog"><button class="icon-button" aria-label="Close checks">×</button></form></header>
+      <form id="check-form" class="sample-controls">
+        <label>DataFrame <input name="frame" required maxlength="256" placeholder="df"></label>
+        <label>Rule <select name="rule"><option value="rows">Minimum rows</option><option value="column">Required column</option><option value="nulls">No missing values</option><option value="unique">Unique and non-null</option></select></label>
+        <label>Column <input name="column" maxlength="256"></label>
+        <label>Minimum <input name="minimum" type="number" min="0" step="1" value="1"></label>
+        <button class="button primary">Add check</button>
+      </form>
+      <ul class="validation-rules"></ul>
+      <p role="status" class="report-status"></p>
+      <footer><button class="button" id="check-live">Run checks in current kernel</button></footer>
+    </dialog>
+    <dialog id="verification-dialog" class="notebook-dialog verification-dialog" aria-labelledby="verify-title">
+      <header><h2 id="verify-title">Verify and compare runs</h2><form method="dialog"><button class="icon-button" id="verify-close" aria-label="Close verification">×</button></form></header>
+      <p>Run Python and SQL cells in notebook order in a separate kernel, then evaluate saved data checks.</p>
+      <div class="verify-controls"><button class="button primary" id="verify-start">Verify in clean kernel</button><button class="button" id="verify-stop" disabled>Stop verification</button></div>
+      <p class="report-status" role="status"></p>
+      <div class="verify-controls">
+        <label>Baseline <select id="verify-baseline"></select></label>
+        <label>Selected run <select id="verify-recent"></select></label>
+      </div>
+      <p id="verify-summary" class="report-status"></p>
+      <div class="verify-table"><table><thead><tr><th>Step</th><th>Baseline</th><th>Selected run</th><th>Change</th></tr></thead><tbody></tbody></table></div>
+    </dialog>
+    <dialog id="format-dialog" class="notebook-dialog" aria-labelledby="format-title">
+      <header><h2 id="format-title">Ruff format preview</h2><form method="dialog"><button class="icon-button" aria-label="Close preview">×</button></form></header>
+      <div class="format-columns"><section><strong>Current</strong><pre id="format-before"></pre></section><section><strong>Formatted</strong><pre id="format-after"></pre></section></div>
+      <footer><button class="button primary" id="format-apply">Apply format</button></footer>
+    </dialog>
+    <dialog id="symbol-dialog" class="notebook-dialog" aria-labelledby="symbol-title">
+      <header><h2 id="symbol-title"></h2><form method="dialog"><button class="icon-button" aria-label="Close symbol results">×</button></form></header>
+      <p role="status"></p><ol></ol>
+    </dialog>
+    <dialog id="debug-dialog" class="notebook-dialog" aria-labelledby="debug-title">
+      <header><h2 id="debug-title"></h2><form method="dialog"><button class="icon-button" aria-label="Close debugger">×</button></form></header>
+      <p class="debug-message"></p><p class="debug-hint"></p><ol></ol><p class="debug-empty">No source frame was reported.</p>
+      <details><summary>Raw traceback</summary><pre></pre></details>
+    </dialog>
+    <dialog id="sample-dialog" class="notebook-dialog" aria-labelledby="sample-heading">
+      <header><h2 id="sample-heading"></h2><button class="icon-button" id="sample-close" aria-label="Close dataset sampling">×</button></header>
+      <div class="sample-controls">
+        <label>Method<select id="sample-method">
+          <option value="head">First rows</option><option value="random">Seeded random</option>
+          <option value="desc">Highest first</option><option value="asc">Lowest first</option>
+          <option value="full">All rows</option>
+        </select></label>
+        <div id="sample-bounds"><label>Row limit<input id="sample-limit" type="number" min="1" max="1000000"></label>
+          <button class="text-action" id="sample-auto"></button></div>
+        <label>Seed<input id="sample-seed" type="number" min="0"></label>
+        <label>Sort column<select id="sample-order"></select></label>
+      </div>
+      <div id="sample-projection">
+        <strong id="sample-count"></strong>
+        <button id="sample-all" class="text-action">Select all</button><button id="sample-none" class="text-action">Clear</button>
+        <div id="sample-columns"></div>
+      </div>
+      <p role="status" id="sample-message"></p>
+      <pre id="sample-code" tabindex="0"></pre>
+      <footer><button class="button" id="sample-copy">Copy as Python</button><button class="button primary" id="sample-insert">Insert cell</button></footer>
+    </dialog>
+    <dialog id="dependency-dialog" class="notebook-dialog" aria-labelledby="dependency-heading">
+      <header><h2 id="dependency-heading">Cell dependencies</h2><button class="icon-button" aria-label="Close dependencies">×</button></header>
+      <label>Run plan <select><option value="upstream">Inputs and selected cell</option><option value="downstream">Selected cell and affected cells</option></select></label>
+      <p>Python names are matched in notebook order. Dynamic code and external data can change results. Review all cells for writes before running.</p>
+      <section></section>
+      <footer><button class="button primary" id="dependency-run">Run cells</button></footer>
+    </dialog>
+    <dialog id="live-frame" aria-labelledby="frame-name">
+      <header><div><div class="eyebrow">PANDAS DATAFRAME</div><h2 id="frame-name"></h2></div>
+        <button id="close-frame" class="icon-button" aria-label="Close DataFrame inspector">×</button></header>
+      <div class="frame-controls">
+        <input id="frame-query" type="search" placeholder="Filter visible page" aria-label="Filter visible page">
+        <button class="button" id="frame-profile" aria-pressed="false">Page profile</button>
+        <button class="button" id="frame-full" title="Scan all rows and columns in the current kernel">Full profile</button>
+        <button class="button" id="frame-checks">Validation checks</button>
+        <button class="button" id="frame-copy">Copy as Python</button>
+        <span id="frame-info" role="status"></span>
+      </div>
+      <div id="frame-scroll"><table id="frame-table"></table></div>
+      <footer>
+        <button class="button" id="prior-rows" aria-label="Previous rows">‹</button><span id="row-range"></span><button class="button" id="next-rows" aria-label="Next rows">›</button>
+        <button class="button" id="prior-columns" aria-label="Previous columns">‹</button><span id="column-range"></span><button class="button" id="next-columns" aria-label="Next columns">›</button>
+        <small>Sort and filter this page only. Text previews stop at 120 characters.</small>
+      </footer>
+    </dialog>
+    <dialog id="view-python" class="notebook-dialog" aria-labelledby="view-heading">
+      <header><h2 id="view-heading">Copy as Python</h2><button class="icon-button" aria-label="Close Python preview">×</button></header>
+      <label>Rows <select id="view-scope"><option value="all">Apply filter and sort to all rows</option><option value="page">Exact visible rows by position</option></select></label>
+      <p>Choose output columns from this page. Filtering and sorting happen before column selection.</p>
+      <div id="view-columns"></div>
+      <pre id="view-source" tabindex="0"></pre>
+      <p role="status" id="view-note"></p>
+      <footer><button class="button" id="view-insert">Insert cell</button><button class="button primary" id="view-copy">Copy as Python</button></footer>
+    </dialog>
     <aside class="global-ai-drawer hidden" id="global-ai-drawer" aria-label="Notebook AI assistant">
       <header><div class="global-ai-title"><button class="icon-button hidden" id="global-ai-back" aria-label="Back to conversations">←</button><div><span class="eyebrow">NOTEBOOK AI</span><strong id="global-ai-title-text">Conversations</strong></div></div><button class="icon-button" id="close-global-ai" aria-label="Close notebook AI">×</button></header>
       <section class="global-ai-conversation-browser" id="global-ai-conversation-browser" aria-label="Notebook AI conversations"></section>
       <div class="global-ai-messages" id="global-ai-messages" aria-live="polite"></div>
       <section class="global-ai-proposal hidden" id="global-ai-proposal"></section>
       <form class="global-ai-compose" id="global-ai-form"><textarea id="global-ai-input" placeholder="Ask about this notebook or request an edit…" required></textarea><button class="button primary" type="submit" id="global-ai-send">Ask</button></form>
-      <p class="global-ai-note">The active notebook is sent to the selected LLM Mesh model. Proposed edits are not saved until accepted.</p>
+      <p class="global-ai-note">Review the model and context before sending. Accept individual proposals to change the notebook.</p>
     </aside>
     <template id="cell-template">
       <article class="cell">
         <div class="cell-rail"><button class="section-collapse hidden" type="button" title="Collapse section" aria-label="Collapse section">⌄</button><button class="drag-handle" title="Drag to reorder" aria-label="Drag to reorder">⠿</button><input class="cell-check" type="checkbox" aria-label="Select cell" /></div>
         <div class="cell-content">
-          <header class="cell-header"><div class="cell-type"><button class="cell-type-selector" title="Change cell type"><span class="cell-language"></span><span class="type-chevron">⌄</span></button><div class="type-options" role="menu"><button data-cell-type="python" role="menuitem"><span>⌘</span> Python</button><button data-cell-type="sql" role="menuitem"><span>▤</span> SQL</button><button data-cell-type="markdown" role="menuitem"><span>¶</span> Markdown</button></div><button class="run-cell" title="Run cell" aria-label="Run cell">▶</button><span class="execution-meta execution-meta-top" aria-live="polite"></span></div><div class="cell-actions"><button class="ai-help" title="Ask AI for help" aria-label="Ask AI for help">✦</button><button class="delete-cell icon-delete" title="Delete cell" aria-label="Delete cell">⌫</button><button class="more-cell" title="More actions" aria-label="More actions">⋮</button><div class="cell-more-menu"><button data-cell-action="clear-output">Clear output</button><button data-cell-action="format">Format cell</button></div></div></header>
+          <header class="cell-header"><div class="cell-type"><button class="cell-type-selector" title="Change cell type"><span class="cell-language"></span><span class="type-chevron">⌄</span></button><div class="type-options" role="menu"><button data-cell-type="python" role="menuitem"><span>⌘</span> Python</button><button data-cell-type="sql" role="menuitem"><span>▤</span> SQL</button><button data-cell-type="markdown" role="menuitem"><span>¶</span> Markdown</button></div><button class="run-cell" title="Run cell" aria-label="Run cell">▶</button><span class="execution-meta execution-meta-top" aria-live="polite"></span></div><div class="cell-actions"><button class="dependencies" type="button">Dependencies</button><button class="ai-help" title="Ask AI for help" aria-label="Ask AI for help">✦</button><button class="delete-cell icon-delete" title="Delete cell" aria-label="Delete cell">⌫</button><button class="more-cell" title="More actions" aria-label="More actions">⋮</button><div class="cell-more-menu"><button data-cell-action="clear-output">Clear output</button><button data-cell-action="format">Format cell</button><button data-cell-action="definition">Go to definition</button><button data-cell-action="references">Find references</button></div></div></header>
           <div class="cell-ai-container"></div>
           <div class="code-editor" aria-label="Cell code"></div>
           <div class="cell-output"></div>
